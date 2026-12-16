@@ -15,6 +15,8 @@
 #include <unordered_map>
 #include <limits>
 #include <stdexcept>
+#include <cmath>
+#include <functional>
 
 #include "platform.h"
 #include "bruker_api.h"
@@ -71,6 +73,22 @@ class TimsFrame
     DecompressedView cached;
 
     DecompressedView decompress_into(char* decompression_buffer, ZSTD_DCtx* decomp_ctx) const;
+
+    // The AccumulationTime correction, as every extraction applies it. Clamped before
+    // conversion: a double out of uint32's range converts with undefined behaviour.
+    // Only nonsensical AccumulationTime values (zero, negative, tiny) get there; fmax
+    // also turns NaN (0 * inf) into 0.
+    static inline uint32_t correct_intensity(uint32_t raw, double correction)
+    {
+        return static_cast<uint32_t>(std::fmin(std::fmax(static_cast<double>(raw) * correction + 0.5, 0.0), 4294967295.0));
+    }
+
+    // Calls visit(scan_id, tof, corrected_intensity) for every peak of a decompressed
+    // frame, in storage order. The only code that knows the decompressed layout.
+    template<typename Visitor>
+    void walk(const DecompressedView& data, Visitor&& visit) const;
+
+    [[noreturn]] void throw_corrupted(const char* what) const;
 
     void decode(const DecompressedView& data,
                 uint32_t* frame_ids,
@@ -217,6 +235,30 @@ public:
                        char* decompression_buffer,
                        ZSTD_DCtx* decomp_ctx) const;
 
+    //! Visit every peak of the frame without storing it anywhere; thread-safe.
+    /**
+     * Calls visit(scan_id, tof, intensity) once per peak, in the order the frame stores
+     * them: scan by scan, by increasing scan id. The values are exactly those
+     * save_to_buffs() extracts, intensities included (corrected for AccumulationTime).
+     *
+     * Meant for reductions over many peaks - sums, histograms, filters - where writing
+     * every peak to memory first costs more than the reduction itself.
+     *
+     * Thread-safe on the same terms as the save_to_buffs() overload taking a
+     * decompression buffer: it never modifies the frame and uses no state shared
+     * through the parent handle. The data cached by decompress() is not used.
+     *
+     * @param visit                 Callable as visit(uint32_t scan_id, uint32_t tof, uint32_t intensity).
+     * @param decompression_buffer  Buffer of at least data_size_bytes(); if null, one is
+     *                              allocated for the call.
+     * @param decomp_ctx            zstd context owned by the calling thread; if null, one
+     *                              is created for the call.
+     */
+    template<typename Visitor>
+    void for_each_peak(Visitor&& visit,
+                       char* decompression_buffer = nullptr,
+                       ZSTD_DCtx* decomp_ctx = nullptr) const;
+
     //! This function is deprecated and intentionally undocumented; do not use.
     void save_to_matrix_buffer(uint32_t* buf,
                                ZSTD_DCtx* decomp_ctx = nullptr)
@@ -224,6 +266,70 @@ public:
 
     friend class TimsDataHandle;
 };
+
+template<typename Visitor>
+void TimsFrame::walk(const DecompressedView& data, Visitor&& visit) const
+{
+    // The decompressed buffer layout: first num_scans uint32s are scan headers;
+    // header s+1 holds twice the number of peaks in scan s (header 0 and the last
+    // scan's count are implicit). Peak data follows: interleaved TOF deltas and
+    // intensities, 2 words per peak.
+    const uint32_t nnum_peaks = num_peaks;
+    const uint32_t num_scans_m1 = num_scans - 1;
+    const double correction = intensity_correction;
+    uint32_t peaks_processed = 0;
+    size_t read_offset = num_scans;
+
+    for(uint32_t scan_idx = 0; scan_idx < num_scans_m1; scan_idx++)
+    {
+        const uint32_t no_peaks = data[scan_idx+1] / 2;
+        if(no_peaks > nnum_peaks - peaks_processed)
+            throw_corrupted("scan headers hold more peaks than NumPeaks");
+        // Starts at UINT32_MAX so that the first delta addition wraps around
+        // correctly: the format stores 1-indexed deltas, so delta=1 means TOF index 0.
+        uint32_t accum_tofs = static_cast<uint32_t>(-1);
+        for(uint32_t ii = 0; ii < no_peaks; ii++)
+        {
+            accum_tofs += data[read_offset];
+            visit(scan_idx, accum_tofs, correct_intensity(data[read_offset+1], correction));
+            read_offset += 2;
+        }
+        peaks_processed += no_peaks;
+    }
+
+    uint32_t accum_tofs = static_cast<uint32_t>(-1); // same convention for the last scan
+    for(; peaks_processed < nnum_peaks; peaks_processed++)
+    {
+        accum_tofs += data[read_offset];
+        visit(num_scans_m1, accum_tofs, correct_intensity(data[read_offset+1], correction));
+        read_offset += 2;
+    }
+}
+
+template<typename Visitor>
+void TimsFrame::for_each_peak(Visitor&& visit, char* decompression_buffer, ZSTD_DCtx* decomp_ctx) const
+{
+    if(num_peaks == 0)
+        return;
+    if(num_scans == 0)
+        throw_corrupted("has peaks, but no scans");
+
+    std::unique_ptr<char[]> own_buffer;
+    if(decompression_buffer == nullptr)
+    {
+        own_buffer = std::make_unique<char[]>(data_size_bytes());
+        decompression_buffer = own_buffer.get();
+    }
+    std::unique_ptr<ZSTD_DCtx, decltype(&ZSTD_freeDCtx)> own_ctx(nullptr, &ZSTD_freeDCtx);
+    if(decomp_ctx == nullptr)
+    {
+        own_ctx.reset(ZSTD_createDCtx());
+        if(!own_ctx)
+            throw std::bad_alloc();
+        decomp_ctx = own_ctx.get();
+    }
+    walk(decompress_into(decompression_buffer, decomp_ctx), visit);
+}
 
 class BrukerTof2MzConverter;
 class Tof2MzConverter;
@@ -507,6 +613,17 @@ public:
         double* retention_times;
     };
 
+private:
+    // Calls visit(k, frame, buffer, ctx) for k in [0, no_indexes) on n_threads threads,
+    // handing frames out in the order given; each thread owns a decompression buffer of
+    // decomp_buffer_size bytes and a zstd context. The first exception is rethrown on
+    // the calling thread once all threads have stopped.
+    void run_on_frames(const uint32_t* indexes,
+                       size_t no_indexes,
+                       size_t n_threads,
+                       const std::function<void(size_t, const TimsFrame&, char*, ZSTD_DCtx*)>& visit);
+
+public:
     // Decode the requested frames into their outputs, in parallel when possible.
     void decode_frames(const uint32_t* indexes,
                        size_t no_indexes,
@@ -541,6 +658,54 @@ public:
 
     //! Expermental API - use discouraged.
     const std::unique_ptr<uint32_t[]>& intensities_buffer() { return _intensities_buffer; };
+
+    //! Call a function on each of the given frames, in parallel.
+    /**
+     * Calls visit(k, frame, decompression_buffer, decomp_ctx) once for every k in
+     * [0, no_indexes), where frame is the frame with id indexes[k]. Runs on the opentims
+     * worker threads (see set_num_threads()), which take frames in the order given, so
+     * frames sorted by id are read from analysis.tdf_bin nearly sequentially. Frame ids
+     * may repeat. Each thread owns its decompression buffer (large enough for any frame
+     * of this dataset) and zstd context, to pass on to TimsFrame::for_each_peak() or
+     * TimsFrame::save_to_buffs().
+     *
+     * visit runs concurrently: it must be thread-safe, and should not call the m/z or
+     * 1/K0 converters. If it throws, the remaining frames are skipped and the first
+     * exception is rethrown here once all threads have stopped: as it was when one
+     * thread ran, otherwise as std::runtime_error with its message (std::bad_alloc stays
+     * std::bad_alloc).
+     */
+    void for_each_frame(const uint32_t* indexes,
+                        size_t no_indexes,
+                        const std::function<void(size_t, const TimsFrame&, char*, ZSTD_DCtx*)>& visit);
+
+    //! Sum peak intensities within per-scan TOF ranges, frame by frame, in parallel.
+    /**
+     * For each frame k (id frame_ids[k]) and region r, sums the intensities of the
+     * frame's peaks whose TOF lies in [tof_start[r*n_scans + s], tof_stop[r*n_scans + s]),
+     * where s is the peak's scan id; a range with start >= stop is empty. Two sums are
+     * written per frame and region:
+     *   result[(k*n_regions + r)*2 + 0]: peaks with intensity >= min_intensity only,
+     *   result[(k*n_regions + r)*2 + 1]: every peak in the range.
+     * Regions are independent and may overlap.
+     *
+     * Each frame is decompressed once for all regions and no peak is stored, which makes
+     * this much faster than extracting the frames and summing afterwards. Intensities are
+     * those extract_frames() returns. Runs on the opentims worker threads, as
+     * for_each_frame(); frame ids may repeat.
+     *
+     * @param n_scans   Length of each region's range arrays; must be at least the number
+     *                  of scans of every requested frame.
+     * @param result    Must hold no_frames * n_regions * 2 values.
+     */
+    void sum_intensity_in_tof_ranges(const uint32_t* frame_ids,
+                                     size_t no_frames,
+                                     const int64_t* tof_start,
+                                     const int64_t* tof_stop,
+                                     size_t n_regions,
+                                     size_t n_scans,
+                                     uint64_t min_intensity,
+                                     uint64_t* result);
 
     //! Obtain the Total Ionic Current for each frame present in the spectrum
     /** The data is saved to the argument buffer - which must be able to hold at least

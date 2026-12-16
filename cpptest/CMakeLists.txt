@@ -139,6 +139,7 @@ set(OPENTIMS_TEST_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/test_corruption.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/test_threading.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/test_repeated_frames.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/test_peak_visitor.cpp"
 )
 
 # Core sources + test support, for one sqlite backend.

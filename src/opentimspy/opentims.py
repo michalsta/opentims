@@ -402,6 +402,61 @@ class OpenTIMS:
             for fr in np.r_[frames]:
                 yield self.query(fr, columns)
 
+    def sum_intensity_in_tof_ranges(
+        self,
+        frames: FRAMES_TYPE,
+        tof_start: npt.ArrayLike,
+        tof_stop: npt.ArrayLike,
+        min_intensity: float = 0,
+    ) -> npt.NDArray[np.uint64]:
+        """Sum peak intensities within per-scan TOF ranges, frame by frame.
+
+        For every frame and every region, adds up the intensities of the frame's
+        peaks whose TOF lies in the region's half-open range for the peak's scan,
+        ``tof_start[region, scan] <= tof < tof_stop[region, scan]``. A range with
+        start >= stop is empty, so a region need not cover every scan. Regions are
+        summed independently and may overlap.
+
+        Each frame is decompressed once, for all regions, in C++ on the opentims
+        worker threads (see ``opentimspy.set_num_threads``), and no peak is stored:
+        much faster, and lighter on memory, than ``query`` followed by numpy. The
+        GIL is released meanwhile. Intensities are the ones ``query`` returns.
+
+        Args:
+            frames: frame ids, as for ``query``; may repeat. Frames are read in
+                the order given, so sorted ids read the file nearly sequentially.
+            tof_start, tof_stop: integer arrays of shape (regions, scans). The scan
+                axis must cover every scan of the requested frames (scans are
+                numbered from 0, so ``max_scan + 1`` columns always do).
+            min_intensity: peaks below this intensity are left out of the first
+                of the two sums returned. Intensities are whole numbers, so a
+                fractional value acts as the next whole number up.
+
+        Returns:
+            np.ndarray of uint64, shape (frames, regions, 2): ``[..., 0]`` sums the
+            peaks with intensity >= min_intensity, ``[..., 1]`` every peak in range.
+        """
+        frames = self._frame_ids(frames)
+        tof_start = np.asarray(tof_start)
+        tof_stop = np.asarray(tof_stop)
+        for name, bounds in (("tof_start", tof_start), ("tof_stop", tof_stop)):
+            if bounds.ndim != 2:
+                raise ValueError(f"{name} must be two-dimensional, (regions, scans); got shape {bounds.shape}.")
+            if not (np.issubdtype(bounds.dtype, np.integer) or bounds.dtype == np.bool_):
+                raise TypeError(f"{name} must hold integers (TOF indices), not {bounds.dtype}.")
+        if tof_start.shape != tof_stop.shape:
+            raise ValueError(f"tof_start and tof_stop must have the same shape; got {tof_start.shape} and {tof_stop.shape}.")
+        # TOF indices are uint32, so clipping to int64 never changes which peaks a range holds.
+        limit = np.iinfo(np.int64).max
+        tof_start, tof_stop = (
+            np.clip(b, 0, limit).astype(np.int64) if b.dtype == np.uint64 else b.astype(np.int64)
+            for b in (tof_start, tof_stop)
+        )
+        if not np.isfinite(min_intensity) or min_intensity < 0:
+            raise ValueError(f"min_intensity must be finite and nonnegative, not {min_intensity}.")
+        threshold = int(min(np.ceil(min_intensity), np.iinfo(np.uint64).max))
+        return self.handle.sum_intensity_in_tof_ranges(frames, tof_start, tof_stop, threshold)
+
     def __iter__(self):
         yield from self.query_iter()
 

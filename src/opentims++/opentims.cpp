@@ -32,6 +32,7 @@
 #else
 #include "zstd/zstd.h"
 #endif
+#include <functional>
 #include "opentims.h"
 #include "tof2mz_converter.h"
 #include "scan2inv_ion_mobility_converter.h"
@@ -92,6 +93,11 @@ void TimsFrame::print() const
 [[noreturn]] static void throw_corrupted_frame(uint32_t frame_id, const std::string& what)
 {
     throw std::runtime_error("Frame " + std::to_string(frame_id) + ": " + what + ". File is either truncated or corrupted.");
+}
+
+void TimsFrame::throw_corrupted(const char* what) const
+{
+    throw_corrupted_frame(id, what);
 }
 
 TimsFrame::DecompressedView TimsFrame::decompress_into(char* decompression_buffer, ZSTD_DCtx* decomp_ctx) const
@@ -240,66 +246,22 @@ void TimsFrame::decode(const DecompressedView& data,
 
     const uint32_t nnum_peaks = num_peaks;
 
-    uint32_t peaks_processed = 0;
-    // The decompressed buffer layout: first num_scans uint32s are scan headers,
-    // each storing the byte offset to the start of that scan's peak data.
-    // Peak data follows: interleaved TOF deltas and intensities (2 words per peak).
-    size_t read_offset = num_scans;
-    uint32_t accum_tofs;
-
-    uint32_t num_scans_m1 = num_scans - 1;
-
-    for(uint32_t scan_idx = 0; scan_idx < num_scans_m1; scan_idx++)
-    {
-        // Initialize to UINT32_MAX so that the first delta addition wraps around
-        // correctly: the format stores 1-indexed deltas, so delta=1 means TOF index 0.
-        accum_tofs = -1;
-
-        // Scan header stores byte offset; divide by 2 (words) to get peak count
-        // for this scan (difference from next scan header gives peaks in this scan).
-        const uint32_t no_peaks = data[scan_idx+1] / 2;
-        if(no_peaks > nnum_peaks - peaks_processed)
-            throw_corrupted_frame(id, "scan headers hold more peaks than NumPeaks");
-
-        const uint32_t for_loop_end = no_peaks + peaks_processed;
-
-        if(scan_ids != nullptr)
-            for(uint32_t ii = peaks_processed; ii < for_loop_end; ii++)
-                scan_ids[ii] = scan_idx;
-
-        for(uint32_t ii = 0; ii < no_peaks; ii++)
-        {
-            accum_tofs += data[read_offset];
-            tofs[peaks_processed] = accum_tofs;
-            read_offset++;
-            intensities[peaks_processed] = data[read_offset];
-            read_offset++;
-            peaks_processed++;
-        }
-    }
-
-    accum_tofs = -1; // same 1-indexed delta convention for the last scan
-
+    uint32_t peak = 0;
     if(scan_ids != nullptr)
-        for(uint32_t ii = peaks_processed; ii < nnum_peaks; ii++)
-            scan_ids[ii] = num_scans_m1;
-
-    while(peaks_processed < nnum_peaks)
-    {
-        accum_tofs += data[read_offset];
-        tofs[peaks_processed] = accum_tofs;
-        read_offset++;
-        intensities[peaks_processed] = data[read_offset];
-        read_offset++;
-        peaks_processed++;
-    }
-
-
-    // Clamped before conversion: a double out of uint32's range converts with
-    // undefined behaviour. Only nonsensical AccumulationTime values (zero,
-    // negative, tiny) get there; fmax also turns NaN (0 * inf) into 0.
-    for(size_t idx = 0; idx < nnum_peaks; idx++)
-        intensities[idx] = static_cast<uint32_t>(std::fmin(std::fmax(static_cast<double>(intensities[idx]) * intensity_correction + 0.5, 0.0), 4294967295.0));
+        walk(data, [&](uint32_t scan, uint32_t tof, uint32_t intensity)
+        {
+            scan_ids[peak] = scan;
+            tofs[peak] = tof;
+            intensities[peak] = intensity;
+            peak++;
+        });
+    else
+        walk(data, [&](uint32_t, uint32_t tof, uint32_t intensity)
+        {
+            tofs[peak] = tof;
+            intensities[peak] = intensity;
+            peak++;
+        });
 
     if(mzs != nullptr)
         parent_tdh.tof2mz_converter->convert(id, mzs, tofs, nnum_peaks);
@@ -745,99 +707,19 @@ void TimsDataHandle::decode_frames(const uint32_t* indexes,
     }
     else
     {
-        std::atomic<size_t> next_task(0);
-        std::atomic<bool> failed(false);
-        enum class DecodeError { none, standard, allocation, unknown };
-        DecodeError first_error = DecodeError::none;
-        std::string error_message;
-        std::mutex error_mutex;
-
-        // Called from a catch handler, on the thread that caught the exception.
-        // R can load both libc++ and libstdc++; their exception_ptr machinery
-        // can then resolve to incompatible runtimes. Transfer diagnostic data
-        // instead, and create a fresh exception on the calling thread.
-        auto record_error = [&]()
-        {
-            std::lock_guard<std::mutex> lock(error_mutex);
-            if(first_error != DecodeError::none)
-                return;
-            first_error = DecodeError::unknown;
-            failed = true;
-            try
+        std::vector<uint32_t> ids;
+        ids.reserve(to_decode.size());
+        for(const auto& task : to_decode)
+            ids.push_back(task.frame_id);
+        run_on_frames(ids.data(), ids.size(), n_threads,
+            [&](size_t k, const TimsFrame& frame, char* buffer, ZSTD_DCtx* ctx)
             {
-                throw;
-            }
-            catch(const std::bad_alloc&)
-            {
-                first_error = DecodeError::allocation;
-            }
-            catch(const std::exception& error)
-            {
-                try
-                {
-                    error_message = error.what();
-                    first_error = DecodeError::standard;
-                }
-                catch(const std::bad_alloc&)
-                {
-                    first_error = DecodeError::allocation;
-                }
-                catch(...)
-                {
-                    // Keep the unknown-error fallback if copying fails.
-                }
-            }
-            catch(...)
-            {
-                // Non-standard exceptions still report failure to the caller.
-            }
-        };
-
-        auto worker = [&]()
-        {
-            try
-            {
-                std::unique_ptr<ZSTD_DCtx, decltype(&ZSTD_freeDCtx)> zstd(ZSTD_createDCtx(), &ZSTD_freeDCtx);
-                std::unique_ptr<char[]> decomp_buffer = std::make_unique<char[]>(decomp_buffer_size);
-                while(!failed)
-                {
-                    const size_t task = next_task.fetch_add(1);
-                    if(task >= to_decode.size())
-                        break;
-                    const TimsFrame& frame = frame_descs.at(to_decode[task].frame_id);
-                    const FrameOutput& out = to_decode[task].output;
-                    frame.save_to_buffs(
-                        out.frame_ids, out.scan_ids, out.tofs, out.intensities,
-                        out.mzs, out.inv_ion_mobilities, out.retention_times,
-                        decomp_buffer.get(), zstd.get());
-                }
-            }
-            catch(...)
-            {
-                record_error();
-            }
-        };
-
-        std::vector<std::thread> threads;
-        try
-        {
-            for(size_t ii = 0; ii < n_threads; ii++)
-                threads.emplace_back(worker);
-        }
-        catch(...)
-        {
-            // Could not start a thread: stop the running ones before reporting.
-            record_error();
-        }
-        for(auto& th : threads)
-            th.join();
-
-        if(first_error == DecodeError::allocation)
-            throw std::bad_alloc();
-        if(first_error == DecodeError::standard)
-            throw std::runtime_error(error_message);
-        if(first_error == DecodeError::unknown)
-            throw std::runtime_error("Unknown exception while decoding frames");
+                const FrameOutput& out = to_decode[k].output;
+                frame.save_to_buffs(
+                    out.frame_ids, out.scan_ids, out.tofs, out.intensities,
+                    out.mzs, out.inv_ion_mobilities, out.retention_times,
+                    buffer, ctx);
+            });
     }
 
     for(const auto& [request, source] : repeats)
@@ -856,6 +738,182 @@ void TimsDataHandle::decode_frames(const uint32_t* indexes,
 }
 
 
+
+void TimsDataHandle::run_on_frames(const uint32_t* indexes,
+                                   size_t no_indexes,
+                                   size_t n_threads,
+                                   const std::function<void(size_t, const TimsFrame&, char*, ZSTD_DCtx*)>& visit)
+{
+    n_threads = (std::min)(n_threads, no_indexes);
+    if(n_threads <= 1)
+    {
+        if(no_indexes == 0)
+            return;
+        std::unique_ptr<ZSTD_DCtx, decltype(&ZSTD_freeDCtx)> zstd(ZSTD_createDCtx(), &ZSTD_freeDCtx);
+        if(!zstd)
+            throw std::bad_alloc();
+        std::unique_ptr<char[]> decomp_buffer = std::make_unique<char[]>(decomp_buffer_size);
+        for(size_t k = 0; k < no_indexes; k++)
+            visit(k, frame_descs.at(indexes[k]), decomp_buffer.get(), zstd.get());
+        return;
+    }
+
+    std::atomic<size_t> next_task(0);
+    std::atomic<bool> failed(false);
+    enum class DecodeError { none, standard, allocation, unknown };
+    DecodeError first_error = DecodeError::none;
+    std::string error_message;
+    std::mutex error_mutex;
+
+    // Called from a catch handler, on the thread that caught the exception.
+    // R can load both libc++ and libstdc++; their exception_ptr machinery
+    // can then resolve to incompatible runtimes. Transfer diagnostic data
+    // instead, and create a fresh exception on the calling thread.
+    auto record_error = [&]()
+    {
+        std::lock_guard<std::mutex> lock(error_mutex);
+        if(first_error != DecodeError::none)
+            return;
+        first_error = DecodeError::unknown;
+        failed = true;
+        try
+        {
+            throw;
+        }
+        catch(const std::bad_alloc&)
+        {
+            first_error = DecodeError::allocation;
+        }
+        catch(const std::exception& error)
+        {
+            try
+            {
+                error_message = error.what();
+                first_error = DecodeError::standard;
+            }
+            catch(const std::bad_alloc&)
+            {
+                first_error = DecodeError::allocation;
+            }
+            catch(...)
+            {
+                // Keep the unknown-error fallback if copying fails.
+            }
+        }
+        catch(...)
+        {
+            // Non-standard exceptions still report failure to the caller.
+        }
+    };
+
+    auto worker = [&]()
+    {
+        try
+        {
+            std::unique_ptr<ZSTD_DCtx, decltype(&ZSTD_freeDCtx)> zstd(ZSTD_createDCtx(), &ZSTD_freeDCtx);
+            std::unique_ptr<char[]> decomp_buffer = std::make_unique<char[]>(decomp_buffer_size);
+            while(!failed)
+            {
+                const size_t task = next_task.fetch_add(1);
+                if(task >= no_indexes)
+                    break;
+                visit(task, frame_descs.at(indexes[task]), decomp_buffer.get(), zstd.get());
+            }
+        }
+        catch(...)
+        {
+            record_error();
+        }
+    };
+
+    std::vector<std::thread> threads;
+    try
+    {
+        for(size_t ii = 0; ii < n_threads; ii++)
+            threads.emplace_back(worker);
+    }
+    catch(...)
+    {
+        // Could not start a thread: stop the running ones before reporting.
+        record_error();
+    }
+    for(auto& th : threads)
+        th.join();
+
+    if(first_error == DecodeError::allocation)
+        throw std::bad_alloc();
+    if(first_error == DecodeError::standard)
+        throw std::runtime_error(error_message);
+    if(first_error == DecodeError::unknown)
+        throw std::runtime_error("Unknown exception while processing frames");
+}
+
+void TimsDataHandle::for_each_frame(const uint32_t* indexes,
+                                    size_t no_indexes,
+                                    const std::function<void(size_t, const TimsFrame&, char*, ZSTD_DCtx*)>& visit)
+{
+    // Restore converter threading on every exit, after any workers have joined.
+    struct RestoreConverterThreading
+    {
+        ~RestoreConverterThreading() { ThreadingManager::get_instance().set_converter_threading(); }
+    } restore_threading;
+    ThreadingManager::get_instance().set_opentims_threading();
+    run_on_frames(indexes, no_indexes, ThreadingManager::get_instance().get_no_opentims_threads(), visit);
+}
+
+void TimsDataHandle::sum_intensity_in_tof_ranges(const uint32_t* frame_ids,
+                                                 size_t no_frames,
+                                                 const int64_t* tof_start,
+                                                 const int64_t* tof_stop,
+                                                 size_t n_regions,
+                                                 size_t n_scans,
+                                                 uint64_t min_intensity,
+                                                 uint64_t* result)
+{
+    for(size_t k = 0; k < no_frames; k++)
+    {
+        const TimsFrame& frame = frame_descs.at(frame_ids[k]);
+        if(frame.num_peaks > 0 && frame.num_scans > n_scans)
+            throw std::invalid_argument("sum_intensity_in_tof_ranges: frame " + std::to_string(frame.id) + " has "
+                + std::to_string(frame.num_scans) + " scans, but the ranges cover only " + std::to_string(n_scans));
+    }
+    std::fill(result, result + no_frames * n_regions * 2, uint64_t(0));
+    if(n_regions == 0)
+        return;
+
+    for_each_frame(frame_ids, no_frames,
+        [&](size_t k, const TimsFrame& frame, char* buffer, ZSTD_DCtx* ctx)
+        {
+            // Sums stay local until the frame is done: adding into result per peak would
+            // have threads on neighbouring frames contending for the same cache lines.
+            std::vector<uint64_t> sums(2 * n_regions, 0);
+            // Peaks arrive scan by scan: load a scan's bounds once, not once per peak.
+            std::vector<int64_t> start(n_regions), stop(n_regions);
+            uint32_t current_scan = (std::numeric_limits<uint32_t>::max)();
+            frame.for_each_peak([&](uint32_t scan, uint32_t tof, uint32_t intensity)
+            {
+                if(scan != current_scan)
+                {
+                    current_scan = scan;
+                    for(size_t r = 0; r < n_regions; r++)
+                    {
+                        start[r] = tof_start[r * n_scans + scan];
+                        stop[r] = tof_stop[r * n_scans + scan];
+                    }
+                }
+                const int64_t t = tof;
+                const uint64_t v = intensity;
+                const uint64_t kept = v >= min_intensity;
+                for(size_t r = 0; r < n_regions; r++)
+                {
+                    const uint64_t inside = (t >= start[r]) & (t < stop[r]);
+                    sums[2*r]     += inside * kept * v;
+                    sums[2*r + 1] += inside * v;
+                }
+            }, buffer, ctx);
+            std::copy(sums.begin(), sums.end(), result + k * n_regions * 2);
+        });
+}
 
 size_t TimsDataHandle::max_peaks_in_frame()
 {

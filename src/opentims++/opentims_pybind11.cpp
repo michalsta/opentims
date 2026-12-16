@@ -301,6 +301,38 @@ PYBIND11_MODULE(opentimspy_cpp, m) {
             py::arg("inv_ion_mobility"),
             py::arg("retention_time")
         )
+        .def("sum_intensity_in_tof_ranges",
+            [](
+                TimsDataHandle& dh,
+                const input_array<uint32_t>& frames,
+                const input_array<int64_t>& tof_start,
+                const input_array<int64_t>& tof_stop,
+                uint64_t min_intensity)
+            {
+                if(frames.ndim() != 1)
+                    throw py::value_error("frames must be one-dimensional");
+                if(tof_start.ndim() != 2 || tof_stop.ndim() != 2)
+                    throw py::value_error("tof_start and tof_stop must be two-dimensional: (regions, scans)");
+                if(tof_start.shape(0) != tof_stop.shape(0) || tof_start.shape(1) != tof_stop.shape(1))
+                    throw py::value_error("tof_start and tof_stop must have the same shape");
+                const size_t n_frames = frames.shape(0);
+                const size_t n_regions = tof_start.shape(0);
+                const size_t n_scans = tof_start.shape(1);
+                py::array_t<uint64_t> result({n_frames, n_regions, size_t(2)});
+                uint64_t* out = result.mutable_data();
+                {
+                    py::gil_scoped_release release;
+                    dh.sum_intensity_in_tof_ranges(frames.data(), n_frames,
+                                                   tof_start.data(), tof_stop.data(),
+                                                   n_regions, n_scans, min_intensity, out);
+                }
+                return result;
+            },
+            py::arg("frames"),
+            py::arg("tof_start"),
+            py::arg("tof_stop"),
+            py::arg("min_intensity")
+        )
         .def("extract_separate_frames", &extract_separate_frames)
         .def("per_frame_TIC",
             [](

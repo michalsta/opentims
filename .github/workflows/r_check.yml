@@ -81,7 +81,12 @@ jobs:
 
       - name: Install zstd (Ubuntu)
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libzstd-dev
+        # Retry downloads and wait for the dpkg lock: a flaky mirror or the
+        # runner's own unattended upgrades otherwise fail this step with
+        # apt's exit code 100 before R is even set up.
+        run: |
+          sudo apt-get -o Acquire::Retries=3 -o DPkg::Lock::Timeout=300 update
+          sudo apt-get -o Acquire::Retries=3 -o DPkg::Lock::Timeout=300 install -y libzstd-dev
 
       - name: Install zstd (macOS)
         if: runner.os == 'macOS'

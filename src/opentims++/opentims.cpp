@@ -906,7 +906,7 @@ void TimsDataHandle::sum_intensity_in_tof_ranges(const uint32_t* frame_ids,
                 const uint64_t kept = v >= min_intensity;
                 for(size_t r = 0; r < n_regions; r++)
                 {
-                    const uint64_t inside = (t >= start[r]) & (t < stop[r]);
+                    const uint64_t inside = uint64_t(t >= start[r]) & uint64_t(t < stop[r]);
                     sums[2*r]     += inside * kept * v;
                     sums[2*r + 1] += inside * v;
                 }

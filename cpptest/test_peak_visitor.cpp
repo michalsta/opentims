@@ -385,7 +385,8 @@ TEST(SumIntensityInTofRanges, ScansAcrossDecodingChunks)
     // Frames decoded in chunks of thousands of peaks: scans that straddle chunk
     // boundaries, scans longer than the window (which must grow), empty scans
     // and an unsorted long scan; few regions (summed peak by peak) and many
-    // (binary search), against brute force.
+    // (binary search), wide (running sums) and narrow (peaks summed directly),
+    // against brute force.
     ThreadCountGuard guard;
     DatasetSpec spec;
     std::mt19937 rng(4242);
@@ -420,14 +421,14 @@ TEST(SumIntensityInTofRanges, ScansAcrossDecodingChunks)
     std::vector<uint32_t> ids = all_ids(spec);
     ids.push_back(1);
     const size_t n_scans = 9;
-    for(size_t n_regions : {size_t(2), size_t(50)})
+    for(const auto [n_regions, narrow] : {std::pair<size_t, bool>{2, false}, {50, false}, {50, true}})
     {
         std::vector<int64_t> start(n_regions * n_scans), stop(n_regions * n_scans);
-        std::uniform_int_distribution<int64_t> bound(-10, 80000);
+        std::uniform_int_distribution<int64_t> bound(-10, 80000), width(0, 40);
         for(size_t i = 0; i < start.size(); i++)
         {
             start[i] = bound(rng);
-            stop[i] = bound(rng);
+            stop[i] = narrow ? start[i] + width(rng) : bound(rng);
             if(i % 5 != 0 && start[i] > stop[i])
                 std::swap(start[i], stop[i]);
         }
@@ -453,7 +454,7 @@ TEST(SumIntensityInTofRanges, ScansAcrossDecodingChunks)
             std::vector<uint64_t> got(exp.size(), 12345);
             h.sum_intensity_in_tof_ranges(ids.data(), ids.size(), start.data(), stop.data(),
                                           n_regions, n_scans, threshold, got.data());
-            EXPECT_EQ(got, exp) << n_regions << " regions, " << n_threads << " threads";
+            EXPECT_EQ(got, exp) << n_regions << (narrow ? " narrow" : " wide") << " regions, " << n_threads << " threads";
         }
     }
 }

@@ -1150,15 +1150,28 @@ void TimsDataHandle::sum_intensity_in_tof_ranges(const uint32_t* frame_ids,
     if(n_regions == 0)
         return;
 
+    // The keys scan by scan: [start, stop) of region 0, of region 1, ... Given
+    // region by region, one scan's keys are a cache line each.
+    const size_t K = 2 * n_regions;
+    std::vector<int64_t> scan_keys(n_scans * K);
+    for(size_t g = 0; g < n_regions; g++)
+        for(size_t sc = 0; sc < n_scans; sc++)
+        {
+            scan_keys[sc * K + 2 * g]     = tof_start[g * n_scans + sc];
+            scan_keys[sc * K + 2 * g + 1] = tof_stop[g * n_scans + sc];
+        }
+
     for_each_frame(frame_ids, no_frames,
         [&](size_t k, const TimsFrame& frame, char* buffer, ZSTD_DCtx* ctx)
         {
             // Within a scan, TOFs increase (deltas are positive), so a region's
             // peaks in a scan are a contiguous run: with running sums of the
             // scan's intensities, two binary searches and a difference, however
-            // many peaks. Scans where that costs more than visiting each peak for
-            // each region (few regions, few peaks), and scans whose TOFs do not
-            // increase (corrupt data), are summed peak by peak.
+            // many peaks; and where regions hold few of the scan's peaks, summing
+            // those directly beats the running sums over the whole scan. Scans where
+            // searching costs more than visiting each peak for each region (few
+            // regions, few peaks), and scans whose TOFs do not increase (corrupt
+            // data), are summed peak by peak.
             std::vector<uint64_t> sums(2 * n_regions, 0);
             const uint32_t n = frame.num_peaks;
             if(n > 0)
@@ -1174,6 +1187,7 @@ void TimsDataHandle::sum_intensity_in_tof_ranges(const uint32_t* frame_ids,
                     size_t capacity = 0;
                     std::unique_ptr<uint32_t[]> tofs, intensities;
                     std::unique_ptr<uint64_t[]> all, kept;
+                    std::vector<uint32_t> found;   // per key, the first peak not below it
                     uint32_t run_scans[chunk], run_lengths[chunk];
 
                     void reserve(size_t want, size_t keep)
@@ -1199,6 +1213,8 @@ void TimsDataHandle::sum_intensity_in_tof_ranges(const uint32_t* frame_ids,
                     window_holder.reset(new Window());
                 Window& w = *window_holder;
                 w.reserve(2 * chunk, 0);
+                if(w.found.size() < K)
+                    w.found.resize(K);
 
                 // Adds the peaks [b, e) of the window, all of scan `scan`, to the sums.
                 auto sum_scan = [&](uint32_t scan, uint32_t b, uint32_t e)
@@ -1208,52 +1224,27 @@ void TimsDataHandle::sum_intensity_in_tof_ranges(const uint32_t* frame_ids,
                     uint64_t* const all = w.all.get();
                     uint64_t* const kept = w.kept.get();
                     const uint32_t len = e - b;
-                    const int64_t* scan_start = tof_start + scan;
-                    const int64_t* scan_stop = tof_stop + scan;
+                    const int64_t* keys = scan_keys.data() + scan * K;
 
                     // Peak by peak costs len * n_regions; the search, a pass over
-                    // the peaks plus about 2 * log2(len) steps per region.
+                    // the peaks plus about log2(len) + 2 steps per key.
                     uint32_t log2_len = 0;
                     while((uint32_t(1) << log2_len) < len)
                         log2_len++;
-                    bool search = uint64_t(len) * n_regions > len + 3 * n_regions * (2 * uint64_t(log2_len) + 2);
+                    bool search = uint64_t(len) * n_regions > len / 2 + K * (uint64_t(log2_len) + 2);
                     if(search)
                     {
-                        // all[i + 1] - all[b], kept[...]: sums of intensities of the
-                        // scan's peaks up to i, all and those >= min_intensity.
                         bool sorted = true;
-                        all[b] = kept[b] = 0;
-                        for(uint32_t i = b; i < e; i++)
-                        {
-                            const uint64_t v = intensities[i];
-                            all[i + 1] = all[i] + v;
-                            kept[i + 1] = kept[i] + (v >= min_intensity ? v : 0);
-                            if(i > b)
-                                sorted &= tofs[i - 1] <= tofs[i];
-                        }
+                        for(uint32_t i = b + 1; i < e; i++)
+                            sorted &= tofs[i - 1] <= tofs[i];
                         search = sorted;
                     }
-                    if(search)
+                    if(!search)
                     {
-                        const uint32_t* first = tofs + b;
-                        const uint32_t* last = tofs + e;
                         for(size_t g = 0; g < n_regions; g++)
                         {
-                            const int64_t lo_key = scan_start[g * n_scans];
-                            const int64_t hi_key = scan_stop[g * n_scans];
-                            if(hi_key <= lo_key)
-                                continue;
-                            const size_t lo = b + first_not_below(first, size_t(last - first), lo_key);
-                            const size_t hi = b + first_not_below(first, size_t(last - first), hi_key);
-                            sums[2*g]     += kept[hi] - kept[lo];
-                            sums[2*g + 1] += all[hi] - all[lo];
-                        }
-                    }
-                    else
-                        for(size_t g = 0; g < n_regions; g++)
-                        {
-                            const int64_t lo_key = scan_start[g * n_scans];
-                            const int64_t hi_key = scan_stop[g * n_scans];
+                            const int64_t lo_key = keys[2 * g];
+                            const int64_t hi_key = keys[2 * g + 1];
                             uint64_t s_kept = 0, s_all = 0;
                             for(uint32_t i = b; i < e; i++)
                             {
@@ -1262,6 +1253,52 @@ void TimsDataHandle::sum_intensity_in_tof_ranges(const uint32_t* frame_ids,
                                 const uint64_t inside = uint64_t(t >= lo_key) & uint64_t(t < hi_key);
                                 s_all  += inside * v;
                                 s_kept += inside * uint64_t(v >= min_intensity) * v;
+                            }
+                            sums[2*g]     += s_kept;
+                            sums[2*g + 1] += s_all;
+                        }
+                        return;
+                    }
+
+                    uint32_t* const found = w.found.data();
+                    for(size_t q = 0; q < K; q++)
+                        found[q] = uint32_t(first_not_below(tofs + b, len, keys[q]));
+                    uint64_t inside = 0;
+                    for(size_t g = 0; g < n_regions; g++)
+                        if(keys[2 * g + 1] > keys[2 * g])
+                            inside += found[2 * g + 1] - found[2 * g];
+                    if(inside > len)
+                    {
+                        // Wide regions: running sums, all[i + 1] - all[b] being the
+                        // sum of the scan's intensities up to i (kept[]: those at or
+                        // above min_intensity), and one difference per region.
+                        all[b] = kept[b] = 0;
+                        for(uint32_t i = b; i < e; i++)
+                        {
+                            const uint64_t v = intensities[i];
+                            all[i + 1] = all[i] + v;
+                            kept[i + 1] = kept[i] + (v >= min_intensity ? v : 0);
+                        }
+                        for(size_t g = 0; g < n_regions; g++)
+                        {
+                            if(keys[2 * g + 1] <= keys[2 * g])
+                                continue;
+                            const size_t lo = b + found[2 * g], hi = b + found[2 * g + 1];
+                            sums[2*g]     += kept[hi] - kept[lo];
+                            sums[2*g + 1] += all[hi] - all[lo];
+                        }
+                    }
+                    else
+                        for(size_t g = 0; g < n_regions; g++)
+                        {
+                            if(keys[2 * g + 1] <= keys[2 * g])
+                                continue;
+                            uint64_t s_kept = 0, s_all = 0;
+                            for(uint32_t i = b + found[2 * g]; i < b + found[2 * g + 1]; i++)
+                            {
+                                const uint64_t v = intensities[i];
+                                s_all += v;
+                                s_kept += v >= min_intensity ? v : 0;
                             }
                             sums[2*g]     += s_kept;
                             sums[2*g + 1] += s_all;

@@ -27,7 +27,7 @@ Each release's section becomes the notes of its GitHub release, and
   over per-scan TOF ranges (several regions in one pass), both over all peaks
   and over peaks at or above an intensity threshold. A region's peaks in a scan
   are found by a branchless binary search, so the cost hardly grows with the
-  number of regions.
+  number of regions, and narrow regions' peaks are summed directly.
 - Reading frames is faster in x86 builds made with GCC: the intensity
   correction no longer calls libm's `fmax` and `fmin` for every peak. The
   values read are unchanged.

@@ -7,16 +7,37 @@ number. R versions carry no pre-release suffix, so 1.2.0b4 was opentimsr 1.2.0.
 Each release's section becomes the notes of its GitHub release, and
 `src/opentimsr/NEWS.md` points here, so R's `news()` shows it too.
 
-## 1.2.4 (unreleased)
+## 1.3.0 (unreleased)
 
 ### Core
 
+- `TimsFrame::for_each_peak(visit, buffer, ctx)` calls `visit(scan, tof,
+  intensity)` for every peak of a frame without storing the peaks, for
+  reductions (sums, histograms, filters) that would otherwise extract whole
+  frames first. Thread-safe like the `save_to_buffs` overload taking a
+  buffer; values are exactly the extracted ones, intensities corrected.
+  Frame decoding is now built on it, so the decompressed layout is read in
+  one place.
+- `TimsDataHandle::for_each_frame(ids, n, visit)` runs a function on many
+  frames on the opentims worker threads, each with its own decompression
+  buffer and zstd context. Threads take frames in the order given, so sorted
+  ids read `analysis.tdf_bin` nearly sequentially. Parallel extraction uses
+  the same machinery.
+- `TimsDataHandle::sum_intensity_in_tof_ranges` sums intensities, per frame,
+  over per-scan TOF ranges (several regions in one pass), both over all peaks
+  and over peaks at or above an intensity threshold.
 - Reading frames is faster in x86 builds made with GCC: the intensity
   correction no longer calls libm's `fmax` and `fmin` for every peak. The
   values read are unchanged.
 
 ### Python
 
+- `OpenTIMS.sum_intensity_in_tof_ranges(frames, tof_start, tof_stop,
+  min_intensity=0)` exposes that reduction: (regions, scans) integer arrays of
+  half-open TOF ranges in, a (frames, regions, 2) `uint64` array of sums out.
+  Each frame is decompressed once for all regions, in parallel with the GIL
+  released, and no peak is stored - several times faster, and far lighter on
+  memory, than `query` followed by numpy.
 - `query`, `frame_arrays` and `frame_arrays_slice` allocate their large
   output arrays as memory mappings of their own, rather than through numpy.
   On Linux numpy marks large arrays for transparent huge pages (as does

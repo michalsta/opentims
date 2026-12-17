@@ -26,22 +26,26 @@ Each release's section becomes the notes of its GitHub release, and
 - `TimsDataHandle::sum_intensity_in_tof_ranges` sums intensities, per frame,
   over per-scan TOF ranges (several regions in one pass), both over all peaks
   and over peaks at or above an intensity threshold. A region's peaks in a scan
-  are found by binary search, so the cost hardly grows with the number of
-  regions.
+  are found by a branchless binary search, so the cost hardly grows with the
+  number of regions.
 - Reading frames is faster in x86 builds made with GCC: the intensity
   correction no longer calls libm's `fmax` and `fmin` for every peak. The
   values read are unchanged.
 - Faster extraction. Frames are decoded in L1-sized chunks with vector
-  kernels: byte-plane un-shuffling written as interleaved stores (which
-  compilers turn into unpack/zip instructions), and the intensity correction
-  without its clamps whenever the frame's factor cannot reach them. On x86
-  with GCC or Clang the correction is also built for x86-64-v2, v3 and v4,
-  with `std::experimental::simd` where the standard library has it, and the
+  kernels written in intrinsics for x86 (SSE2 to AVX-512) and AArch64, so
+  speed no longer depends on what a compiler's auto-vectoriser makes of a
+  loop: byte-plane un-shuffling, TOF running sums, the intensity correction
+  (without its clamps whenever the factor and the chunk's largest value
+  cannot reach them; on AArch64 by saturating conversions, clamps included)
+  and the open-source TOF to m/z conversion. On x86 with GCC or Clang the
+  kernels are also built for x86-64-v2, v3 and v4, and the
   best level the CPU supports is picked at run time
   (`OPENTIMS_SIMD_LEVEL=baseline`, `v2`, `v3` or `v4` forces one). With the
   open-source converters (or Bruker's with lookup tables), m/z is converted
   while each chunk is still in cache, 1/K0 once per scan rather than per
-  peak, and every column is written once. Every level gives the same values.
+  peak, and every column is written once. Every level gives the same values,
+  and open-source m/z are now the same bits on ARM as on x86 (there the
+  compiler used to fuse its multiply-add, a difference of a few ULP).
 - Large extractions (48 MiB of output or more, `OPENTIMS_STREAM_MIN_BYTES`
   overrides) into memory written before write their columns with stores
   that bypass the caches, as on x86 an ordinary store first reads the line

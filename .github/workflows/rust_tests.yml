@@ -1,0 +1,54 @@
+name: Rust tests
+
+on:
+    push:
+        branches:
+            - ci-test
+            - main
+            - master
+            - devel
+            - tests
+            - opentimsrust
+    workflow_call:
+    workflow_dispatch:
+
+jobs:
+  # The Rust bindings (src/opentimsrust) on the platforms the Python wheels target.
+  rust_tests:
+    name: ${{ matrix.os }}${{ matrix.features && format(' / {0}', matrix.features) || '' }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, macos-15-intel, windows-latest, windows-11-arm]
+        features: ['']
+        include:
+          # System SQLite and zstd instead of building them.
+          - os: ubuntu-latest
+            features: --no-default-features --features system-zstd
+    defaults:
+      run:
+        working-directory: src/opentimsrust
+    steps:
+      # The crate reaches the core and the test data through symlinks.
+      - name: Keep symlinks on Windows
+        if: runner.os == 'Windows'
+        working-directory: .
+        run: git config --global core.symlinks true
+      - uses: actions/checkout@v5
+      - name: System libraries
+        if: matrix.features != ''
+        working-directory: .
+        run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev libzstd-dev
+      - name: Toolchain
+        working-directory: .
+        run: rustup update stable && rustup default stable && rustup component add clippy
+      - name: Build
+        run: cargo build --all-targets ${{ matrix.features }}
+      - name: Test
+        run: cargo test ${{ matrix.features }}
+      - name: Clippy
+        run: cargo clippy --all-targets ${{ matrix.features }} -- -D warnings
+      - name: Package
+        if: matrix.features == ''
+        run: cargo package --allow-dirty

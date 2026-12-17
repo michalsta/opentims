@@ -14,6 +14,8 @@ src/opentims++/   C++20 core: frame index, decompression, tof→m/z and
 src/opentimspy/   Python package (pybind11 module `opentimspy_cpp` + pure-Python wrapper)
 src/opentimsr/    R package (Rcpp), on CRAN and in GitHub releases
 src/opentimsj/    Scala/JNI bindings (sbt) — not built or tested by CI
+src/opentimsrust/ Rust crate `opentimsrust`: C ABI shim (csrc/) over the core,
+                  safe API in src/lib.rs, built by build.rs with `cc`
 ```
 
 Symlinks tie these together — keep them intact, and note Windows checkouts break
@@ -23,6 +25,9 @@ them:
 - `src/opentimsr/src/opentims_core -> ../../opentims++`
 - `src/opentimsr/inst/extdata/test.d -> ../../../../pytest/test.d`
 - `src/opentimsr/NEWS.md -> ../../CHANGELOG.md`
+- `src/opentimsrust/opentims++ -> ../opentims++`
+- `src/opentimsrust/tests/test.d -> ../../../pytest/test.d`
+- `src/opentimsrust/LICENCE -> ../../LICENCE`, `src/opentimsrust/NOTICE -> ../../NOTICE`
 
 ## Core architecture (src/opentims++)
 
@@ -85,6 +90,22 @@ scikit-build-core + pybind11; `pyproject.toml` passes
 compiled straight into the module with the bundled zstd decoder (deliberate —
 see the macOS delocate comment in `CMakeLists.txt`). Not an editable install:
 reinstall after any change, C++ or Python.
+
+### Rust
+
+```bash
+cd src/opentimsrust && cargo test     # builds the core with `cc`, runs tests/read.rs on pytest/test.d
+```
+
+`build.rs` compiles the unity build `opentims_all.cpp` plus `csrc/opentims_capi.cpp`
+with `OPENTIMS_LINK_SQLITE_STATICALLY`; SQLite and zstd are linked from the
+`libsqlite3-sys` and `zstd-sys` crates (not the bundled `sqlite3.c` /
+`zstddeclib.c`), so programs also using `rusqlite` or `zstd` get one copy of each.
+The bundled `sqlite/sqlite3.h` and `zstd/zstd.h` still provide the declarations.
+The C ABI never lets an exception out: failures come back as a malloc'ed message
+in a `char** err` argument. A new core API reaches Rust by adding an `ot_*`
+function to the shim, its declaration to `src/ffi.rs`, and a safe method in
+`src/lib.rs`. The crate version follows `pyproject.toml` by hand.
 
 ### C++ library
 
@@ -154,6 +175,9 @@ cmake --build build-tests && ctest --test-dir build-tests --output-on-failure -j
 - `run_tests.yml` — pytest on Linux x86/ARM, Windows x86/ARM, macOS Intel/ARM,
   Python 3.9–3.14, plus a clang job on Linux; also runs with the Bruker bridge on
   Linux/Windows.
+- `rust_tests.yml` — the Rust crate (build, tests, clippy, `cargo package`) on
+  Linux x86/ARM, macOS Intel/ARM, Windows x86/ARM, plus system SQLite/zstd on Linux.
+  Not part of `publish.yml`.
 - `cpp_tests.yml` — the C++ suite on the same platforms, plus ASan+UBSan, TSan,
   hardened standard libraries, Valgrind, a 5-minute libFuzzer run, and an
   install-and-consume check of the shared library. Not part of `publish.yml`.

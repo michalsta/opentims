@@ -11,6 +11,17 @@ set(OPENTIMS_VERSION_FULL "${CMAKE_MATCH_1}${CMAKE_MATCH_2}") # 1.2.0b2 — info
 
 project(opentims VERSION "${OPENTIMS_VERSION}" LANGUAGES CXX C)
 
+# zstd's x86-64 BMI2 assembly Huffman decoder (bundled zstd only; GAS syntax,
+# so not with MSVC). zstd decides per target whether to use it: x86-64 only,
+# BMI2 checked at runtime, off under MSan.
+option(OPENTIMS_ZSTD_ASM "Use the assembly Huffman decoder in the bundled zstd" ON)
+if(OPENTIMS_ZSTD_ASM AND NOT MSVC)
+    enable_language(ASM)
+    set(OPENTIMS_ZSTD_ASM_ACTIVE ON)
+else()
+    set(OPENTIMS_ZSTD_ASM_ACTIVE OFF)
+endif()
+
 # BUILD_SHARED_LIBS (standard CMake variable) controls static vs shared.
 # Pass -DBUILD_SHARED_LIBS=ON for a shared library (.so/.dylib).
 option(OPENTIMS_BUILD_LIB    "Build the opentims C++ library"      ON)
@@ -90,6 +101,15 @@ macro(opentims_compile_options _target)
     endif()
 endmacro()
 
+# Compile the bundled zstd decoder into a target.
+macro(opentims_add_bundled_zstd _target)
+    target_sources(${_target} PRIVATE "${OPENTIMS_SRC_DIR}/zstd/zstddeclib.c")
+    if(OPENTIMS_ZSTD_ASM_ACTIVE)
+        target_sources(${_target} PRIVATE "${OPENTIMS_SRC_DIR}/zstd/huf_decompress_amd64.S")
+        target_compile_definitions(${_target} PRIVATE OPENTIMS_ZSTD_ASM)
+    endif()
+endmacro()
+
 # Link zstd to a target: prefer system, fall back to the bundled decoder.
 macro(opentims_link_zstd _target)
     find_package(zstd QUIET)
@@ -100,7 +120,7 @@ macro(opentims_link_zstd _target)
         target_link_libraries(${_target} PRIVATE zstd::libzstd_static)
         message(STATUS "opentims(${_target}): using system zstd (static)")
     else()
-        target_sources(${_target} PRIVATE "${OPENTIMS_SRC_DIR}/zstd/zstddeclib.c")
+        opentims_add_bundled_zstd(${_target})
         target_include_directories(${_target} PRIVATE "${OPENTIMS_SRC_DIR}/zstd")
         message(STATUS "opentims(${_target}): using bundled zstd decoder")
     endif()
@@ -264,7 +284,7 @@ if(OPENTIMS_BUILD_PYTHON)
         # rejects such libraries, causing the wheel build to fail with code 1.
         # The bundled single-file decoder produces no external dylib dependency
         # and restores the behaviour that existed before the CMakeLists rewrite.
-        target_sources(opentimspy_cpp PRIVATE "${OPENTIMS_SRC_DIR}/zstd/zstddeclib.c")
+        opentims_add_bundled_zstd(opentimspy_cpp)
         target_include_directories(opentimspy_cpp PRIVATE "${OPENTIMS_SRC_DIR}/zstd")
         if(OPENTIMS_LINK_SQLITE_STATICALLY)
             opentims_link_sqlite(opentimspy_cpp)

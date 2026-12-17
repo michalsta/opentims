@@ -44,7 +44,10 @@
 #define ZSTD_STRIP_ERROR_STRINGS
 #define ZSTD_TRACE 0
 /* TODO: Can't amalgamate ASM function */
+/* OpenTIMS: builds that assemble huf_decompress_amd64.S define OPENTIMS_ZSTD_ASM */
+#ifndef OPENTIMS_ZSTD_ASM
 #define ZSTD_DISABLE_ASM 1
+#endif
 
 /* Include zstd_deps.h first with all the options we need enabled. */
 #define ZSTD_DEPS_NEED_MALLOC

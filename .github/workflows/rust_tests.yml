@@ -10,6 +10,11 @@ on:
             - tests
             - opentimsrust
     workflow_call:
+        inputs:
+            ref:
+                description: Git ref to test (default the triggering commit)
+                type: string
+                default: ''
     workflow_dispatch:
 
 jobs:
@@ -36,6 +41,8 @@ jobs:
         working-directory: .
         run: git config --global core.symlinks true
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.ref }}
       - name: System libraries
         if: matrix.features != ''
         working-directory: .
@@ -52,3 +59,31 @@ jobs:
       - name: Package
         if: matrix.features == ''
         run: cargo package --allow-dirty
+
+  # The oldest Rust the crate claims (rust-version in Cargo.toml). Dependencies are
+  # resolved to versions that support it; libsqlite3-sys is held at 0.28, the
+  # newest whose code still compiles there (later ones need Rust 1.77 or newer
+  # whatever their rust-version says), which the crate's wide range allows.
+  msrv:
+    name: MSRV
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: src/opentimsrust
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.ref }}
+      - name: Toolchains
+        working-directory: .
+        run: |
+          msrv="$(sed -n 's/^rust-version *= *"\(.*\)"/\1/p' src/opentimsrust/Cargo.toml)"
+          echo "MSRV=$msrv" >> "$GITHUB_ENV"
+          rustup update stable
+          rustup toolchain install "$msrv" --profile minimal
+      - name: Resolve dependencies for the MSRV
+        run: |
+          CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback cargo +stable generate-lockfile
+          cargo +stable update -p libsqlite3-sys --precise 0.28.0
+      - name: Test
+        run: cargo +"$MSRV" test --locked

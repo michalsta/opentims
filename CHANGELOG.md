@@ -29,9 +29,22 @@ Each release's section becomes the notes of its GitHub release, and
 - Reading frames is faster in x86 builds made with GCC: the intensity
   correction no longer calls libm's `fmax` and `fmin` for every peak. The
   values read are unchanged.
+- Frames are decoded in L1-sized chunks with vector kernels: byte-plane
+  un-shuffling written as interleaved stores (which compilers turn into
+  unpack/zip instructions), and the intensity correction without its clamps
+  whenever the frame's factor cannot reach them. On x86 with GCC or Clang the
+  correction is built for x86-64-v2, v3 and v4 as well, with
+  `std::experimental::simd` where the standard library has it, and the best
+  level the CPU supports is picked at run time (`OPENTIMS_SIMD_LEVEL=baseline`,
+  `v2`, `v3` or `v4` forces one). Single-threaded extraction is 2-13% faster
+  (most with AVX2 and AVX-512), threaded 2-7%. Every level gives the same
+  values.
 
 ### Python
 
+- `opentimspy.simd_level()`, `simd_levels_available()` and
+  `set_simd_level(name)` report and choose the decoder's instruction set
+  level.
 - `OpenTIMS.sum_intensity_in_tof_ranges(frames, tof_start, tof_stop,
   min_intensity=0)` exposes that reduction: (regions, scans) integer arrays of
   half-open TOF ranges in, a (frames, regions, 2) `uint64` array of sums out.

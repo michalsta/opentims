@@ -39,6 +39,34 @@ all_columns_dtype = (np.uint32,) * 4 + (np.double,) * 3
 column_to_dtype = dict(zip(all_columns, all_columns_dtype))
 
 
+def _empty_arrays(specs):
+    """Uninitialised arrays, like np.empty, for the large outputs of extraction.
+
+    specs: (shape, dtype, order) per array. The memory does not come from
+    numpy's allocator: on Linux numpy marks large arrays for transparent huge
+    pages, and with the kernel's default settings writing to them then stalls
+    on defragmenting RAM whenever it is fragmented (2-6x slower extraction on
+    such a machine). Instead the arrays are marked only as far as free huge
+    pages reach (see huge_page_budget in opentims_pybind11.cpp), one budget for
+    all of them.
+    """
+    budget = opentimspy.opentimspy_cpp.huge_page_budget()
+    arrays = []
+    for shape, dtype, order in specs:
+        shape = (shape,) if np.ndim(shape) == 0 else tuple(shape)
+        flat, hinted = opentimspy.opentimspy_cpp.empty_array(
+            int(np.prod(shape, dtype=np.int64)), np.dtype(dtype), budget
+        )
+        budget -= hinted
+        arrays.append(flat.reshape(shape, order=order))
+    return arrays
+
+
+def _empty(shape, dtype, order="C"):
+    """One array from _empty_arrays."""
+    return _empty_arrays([(shape, dtype, order)])[0]
+
+
 def setup_opensource():
     """Set up open-source converters for m/z and ion mobility.
 
@@ -312,8 +340,19 @@ class OpenTIMS:
         """Return a dictionary of empty numpy arrays to be filled with raw data. Some are left empty and thus not filled."""
         self._check_columns(selected_columns)
 
+        selected = [
+            (col, dtype)
+            for col, dtype in zip(self.all_columns, self.all_columns_dtypes)
+            if col in selected_columns
+        ]
+        filled = dict(
+            zip(
+                (col for col, _ in selected),
+                _empty_arrays([(size, dtype, "C") for _, dtype in selected]),
+            )
+        )
         return {
-            col: np.empty(shape=size if col in selected_columns else 0, dtype=dtype)
+            col: filled[col] if col in filled else np.empty(0, dtype=dtype)
             for col, dtype in zip(self.all_columns, self.all_columns_dtypes)
         }
 
@@ -492,7 +531,7 @@ class OpenTIMS:
         frames = self._frame_ids(frames)
         try:
             peaks_cnt = self.handle.no_peaks_in_frames(frames)
-            X = np.empty(shape=(peaks_cnt, 4), order="F", dtype=np.uint32)
+            X = _empty((peaks_cnt, 4), np.uint32, order="F")
             self.handle.extract_frames(frames, X)
             return X
         except IndexError:
@@ -516,7 +555,7 @@ class OpenTIMS:
         if step == 0:
             raise RuntimeError("frame_arrays_slice: step must be > 0")
         peaks_cnt = self.handle.no_peaks_in_slice(start, stop, step)
-        X = np.empty(shape=(peaks_cnt, 4), order="F", dtype=np.uint32)
+        X = _empty((peaks_cnt, 4), np.uint32, order="F")
         self.handle.extract_frames_slice(start, stop, step, X)
         return X
 

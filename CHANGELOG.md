@@ -15,6 +15,20 @@ Each release's section becomes the notes of its GitHub release, and
   correction no longer calls libm's `fmax` and `fmin` for every peak. The
   values read are unchanged.
 
+### Python
+
+- `query`, `frame_arrays` and `frame_arrays_slice` allocate their large
+  output arrays as memory mappings of their own, rather than through numpy.
+  On Linux numpy marks large arrays for transparent huge pages (as does
+  glibc's `malloc` in some distributions, e.g. Fedora 45), and under the
+  kernel's default `defrag=madvise` filling them stalled on memory compaction
+  and reclaim whenever RAM was fragmented: extracting a whole dataset ran
+  2-6x slower, and evicted cached data files. With 4 KiB pages the arrays are
+  still marked as far as free huge pages reach, as huge pages speed up
+  random access to them afterwards; with larger pages (e.g. Apple silicon
+  under Asahi Linux) they are not, as there filling huge pages cost more than
+  they gained. The arrays are ordinary numpy arrays as before.
+
 ## 1.2.3 (2026-11-03)
 
 ### Core

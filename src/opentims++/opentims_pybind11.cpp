@@ -8,8 +8,19 @@
 #include <pybind11/pybind11.h>
 #include <pybind11/numpy.h>
 #include <pybind11/stl.h>
+#include <algorithm>
 #include <cstdint>
+#include <cstdlib>
+#include <fstream>
+#include <limits>
+#include <new>
+#include <sstream>
+#include <string>
 #include "platform.h"
+#ifdef __linux__
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 #include "opentims_all.h"
 
 namespace py = pybind11;
@@ -64,6 +75,192 @@ template<typename T> T* get_ptr(py::buffer& buf, const char* name, size_t min_si
     if(static_cast<size_t>(info.size) < min_size)
         throw py::value_error(prefix + "is too small: holds " + std::to_string(info.size) + " elements, needs " + std::to_string(min_size));
     return static_cast<T*>(info.ptr);
+}
+
+// Output arrays of extraction (opentimspy.opentims._empty_arrays).
+//
+// On Linux numpy marks large allocations MADV_HUGEPAGE, and so does glibc's
+// malloc in some distributions (Fedora 45: glibc.malloc.hugetlb on by default).
+// Under the kernel's default defrag=madvise, the first touch of every huge page
+// of such memory compacts and reclaims RAM on the spot when no free huge page is
+// at hand: on fragmented memory a 2 GB query ran 2-6x slower for it, and evicted
+// cached files. So large arrays are mappings of their own, marked only as far as
+// free huge pages reach (huge_page_budget), so that the mark never has to
+// compact; and only with 4 KiB base pages, where huge pages pay: with 2 MiB pages
+// random access to the arrays afterwards (fancy indexing, argsort) ran 1.25-1.5x
+// faster on x86-64, while with 16 KiB pages (Apple M1 under Asahi, 32 MiB huge
+// pages) filling them took twice as long and random access gained 10% at most.
+
+// The size of a transparent huge page: 2 MiB on x86-64 and on arm64 with 4 KiB
+// pages, 32 MiB with 16 KiB pages (e.g. Asahi), 512 MiB with 64 KiB pages.
+static size_t huge_page_size()
+{
+#ifdef __linux__
+    static const size_t size = [] {
+        std::ifstream f("/sys/kernel/mm/transparent_hugepage/hpage_pmd_size");
+        size_t v = 0;
+        if(f >> v && v != 0 && (v & (v - 1)) == 0)
+            return v;
+        return size_t(2) << 20;
+    }();
+    return size;
+#else
+    return size_t(2) << 20;
+#endif
+}
+
+static size_t base_page_size()
+{
+#ifdef __linux__
+    const long v = sysconf(_SC_PAGESIZE);
+    return v > 0 ? static_cast<size_t>(v) : 4096;
+#else
+    return 4096;
+#endif
+}
+
+// Memory for an output array. Blocks of 4 MiB or more are mappings of their
+// own, so that neither numpy's nor malloc's huge page mark reaches them, and so
+// that a mark of ours never outlives the array (on the malloc heap it would stay
+// with memory that later allocations reuse). Blocks of two huge pages or more
+// are aligned to a huge page, so that all of them may be backed by huge pages.
+struct OutputBlock
+{
+    void* data;
+    size_t mapped; // 0: from std::malloc
+
+    static OutputBlock* allocate(size_t nbytes)
+    {
+#ifdef __linux__
+        const size_t hp = huge_page_size();
+        const size_t page = base_page_size();
+        if(nbytes >= (size_t(4) << 20) && nbytes <= std::numeric_limits<size_t>::max() - 2 * hp)
+        {
+            const size_t align = nbytes >= 2 * hp ? hp : page;
+            const size_t len = (nbytes + align - 1) & ~(align - 1);
+            const size_t slack = align - page; // extra mapped so that an aligned start exists
+            void* p = mmap(nullptr, len + slack, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if(p == MAP_FAILED)
+                throw std::bad_alloc();
+            const uintptr_t raw = reinterpret_cast<uintptr_t>(p);
+            const uintptr_t aligned = (raw + align - 1) & ~(align - 1);
+            if(aligned > raw)
+                munmap(p, aligned - raw);
+            if(raw + len + slack > aligned + len)
+                munmap(reinterpret_cast<void*>(aligned + len), raw + len + slack - (aligned + len));
+            return new OutputBlock{reinterpret_cast<void*>(aligned), len};
+        }
+#endif
+        void* p = std::malloc((std::max)(nbytes, size_t(1)));
+        if(p == nullptr)
+            throw std::bad_alloc();
+        return new OutputBlock{p, 0};
+    }
+
+    static void release(void* block)
+    {
+        OutputBlock* b = static_cast<OutputBlock*>(block);
+#ifdef __linux__
+        if(b->mapped != 0)
+            munmap(b->data, b->mapped);
+        else
+#endif
+            std::free(b->data);
+        delete b;
+    }
+};
+
+// The value in brackets of a sysfs choice, e.g. "always [madvise] never".
+static std::string selected_choice(const std::string& text)
+{
+    const size_t open = text.find('[');
+    const size_t close = text.find(']', open);
+    if(open == std::string::npos || close == std::string::npos)
+        return std::string();
+    return text.substr(open + 1, close - open - 1);
+}
+
+// How many bytes of fresh memory may be marked MADV_HUGEPAGE without making
+// page faults compact or reclaim memory, from the contents of
+// /sys/kernel/mm/transparent_hugepage/{enabled,defrag} and /proc/buddyinfo.
+static size_t huge_page_budget_from(const std::string& enabled, const std::string& defrag, const std::string& buddyinfo,
+                                    size_t page_size, size_t huge_size)
+{
+    if(page_size == 0 || huge_size < page_size || (page_size & (page_size - 1)) != 0 || (huge_size & (huge_size - 1)) != 0)
+        return 0;
+    // Only with 4 KiB base pages: see the top of this section.
+    if(page_size != 4096)
+        return 0;
+    // The buddy order of one huge page: 9 for 2 MiB over 4 KiB pages.
+    int huge_order = 0;
+    while((page_size << huge_order) < huge_size)
+        huge_order++;
+    // always: unmarked memory gets huge pages anyway, and marking it would let
+    // faults compact (defrag=madvise). never, or unknown: the mark does nothing.
+    if(selected_choice(enabled) != "madvise")
+        return 0;
+    const std::string mode = selected_choice(defrag);
+    if(mode == "defer" || mode == "never")
+        return std::numeric_limits<size_t>::max(); // faults never compact here
+    if(mode != "madvise" && mode != "defer+madvise" && mode != "always")
+        return 0;
+    // Free blocks of a huge page or more ("Node 0, zone Normal c0 c1 ... c10"),
+    // in every zone: on arm64 the DMA zone may hold all of RAM (Apple silicon
+    // under Asahi); on x86-64 it is 16 MiB, a few blocks at most.
+    size_t blocks = 0;
+    std::istringstream lines(buddyinfo);
+    std::string line;
+    while(std::getline(lines, line))
+    {
+        std::istringstream fields(line);
+        std::string node, node_id, zone_word, zone;
+        if(!(fields >> node >> node_id >> zone_word >> zone) || node != "Node" || zone_word != "zone")
+            continue;
+        size_t count;
+        for(int order = 0; fields >> count; order++)
+            if(order >= huge_order && order < huge_order + 20)
+                blocks += count << (order - huge_order);
+    }
+    // Leave a quarter, and at least 16 blocks, to everyone else.
+    const size_t spare = (std::max)(blocks / 4, size_t(16));
+    return blocks > spare ? (blocks - spare) * huge_size : 0;
+}
+
+static size_t huge_page_budget()
+{
+#ifdef __linux__
+    auto slurp = [](const char* path) {
+        std::ifstream f(path);
+        std::ostringstream ss;
+        ss << f.rdbuf();
+        return ss.str();
+    };
+    return huge_page_budget_from(slurp("/sys/kernel/mm/transparent_hugepage/enabled"),
+                                 slurp("/sys/kernel/mm/transparent_hugepage/defrag"),
+                                 slurp("/proc/buddyinfo"),
+                                 base_page_size(), huge_page_size());
+#else
+    return 0;
+#endif
+}
+
+// Mark the whole huge-page-sized stretches of [data, data + nbytes), from the start and
+// up to budget bytes, MADV_HUGEPAGE. Returns the number of bytes marked.
+static size_t hint_huge_pages([[maybe_unused]] void* data, [[maybe_unused]] size_t nbytes, [[maybe_unused]] size_t budget)
+{
+#ifdef __linux__
+    const size_t hp = huge_page_size();
+    const uintptr_t begin = (reinterpret_cast<uintptr_t>(data) + hp - 1) & ~(hp - 1);
+    const uintptr_t end = (reinterpret_cast<uintptr_t>(data) + nbytes) & ~(hp - 1);
+    if(end <= begin)
+        return 0;
+    const size_t len = (std::min)(size_t(end - begin), budget & ~(hp - 1));
+    if(len == 0 || madvise(reinterpret_cast<void*>(begin), len, MADV_HUGEPAGE) != 0)
+        return 0;
+    return len;
+#else
+    return 0;
+#endif
 }
 
 template<typename T>
@@ -364,6 +561,26 @@ PYBIND11_MODULE(opentimspy_cpp, m) {
                 }
         )
         ;
+
+    // An uninitialised 1D array, like np.empty, but not from numpy's allocator,
+    // and how many of its bytes were marked for transparent huge pages:
+    // see huge_page_budget() above.
+    m.def("empty_array", [](size_t n, const py::dtype& dt, size_t hint_budget)
+                                {
+                                    const size_t itemsize = static_cast<size_t>(dt.itemsize());
+                                    if(itemsize != 0 && n > std::numeric_limits<size_t>::max() / itemsize)
+                                        throw std::bad_alloc();
+                                    const size_t nbytes = n * itemsize;
+                                    OutputBlock* block = OutputBlock::allocate(nbytes);
+                                    py::capsule owner(block, &OutputBlock::release);
+                                    void* data = block->data;
+                                    const size_t hinted = hint_huge_pages(data, nbytes, hint_budget);
+                                    return py::make_tuple(py::array(dt, {static_cast<py::ssize_t>(n)}, {static_cast<py::ssize_t>(itemsize)}, data, owner), hinted);
+                                }, py::arg("n"), py::arg("dtype"), py::arg("hint_budget") = 0);
+    m.def("huge_page_budget", []() { return huge_page_budget(); });
+    m.def("huge_page_budget_from", &huge_page_budget_from, py::arg("enabled"), py::arg("defrag"), py::arg("buddyinfo"),
+          py::arg("page_size") = 4096, py::arg("huge_size") = size_t(2) << 20);
+    m.def("huge_page_size", []() { return huge_page_size(); });
 
     m.def("setup_bruker_so", [](const std::string& path)
                                 {

@@ -1102,6 +1102,34 @@ void TimsDataHandle::for_each_frame(const uint32_t* indexes,
     run_on_frames(indexes, no_indexes, ThreadingManager::get_instance().get_no_opentims_threads(), visit);
 }
 
+namespace
+{
+
+// The index of the first of the n sorted values not below key (std::lower_bound),
+// without branches: which half to keep is unpredictable, and a mispredicted
+// branch per step cost more than the whole step. GCC makes the conditional a
+// cmov by itself; Clang turns it back into a branch unless told it cannot be
+// predicted.
+inline size_t first_not_below(const uint32_t* a, size_t n, int64_t key)
+{
+    if(n == 0)
+        return 0;
+    const uint32_t* base = a;
+    while(n > 1)
+    {
+        const size_t half = n / 2;
+#if defined(__clang__)
+        base = __builtin_unpredictable(int64_t(base[half]) < key) ? base + half : base;
+#else
+        base = int64_t(base[half]) < key ? base + half : base;
+#endif
+        n -= half;
+    }
+    return size_t(base - a) + size_t(int64_t(*base) < key);
+}
+
+} // anonymous namespace
+
 void TimsDataHandle::sum_intensity_in_tof_ranges(const uint32_t* frame_ids,
                                                  size_t no_frames,
                                                  const int64_t* tof_start,
@@ -1172,7 +1200,6 @@ void TimsDataHandle::sum_intensity_in_tof_ranges(const uint32_t* frame_ids,
                 Window& w = *window_holder;
                 w.reserve(2 * chunk, 0);
 
-                auto below = [](uint32_t t, int64_t key) { return int64_t(t) < key; };
                 // Adds the peaks [b, e) of the window, all of scan `scan`, to the sums.
                 auto sum_scan = [&](uint32_t scan, uint32_t b, uint32_t e)
                 {
@@ -1216,8 +1243,8 @@ void TimsDataHandle::sum_intensity_in_tof_ranges(const uint32_t* frame_ids,
                             const int64_t hi_key = scan_stop[g * n_scans];
                             if(hi_key <= lo_key)
                                 continue;
-                            const size_t lo = b + size_t(std::lower_bound(first, last, lo_key, below) - first);
-                            const size_t hi = b + size_t(std::lower_bound(first, last, hi_key, below) - first);
+                            const size_t lo = b + first_not_below(first, size_t(last - first), lo_key);
+                            const size_t hi = b + first_not_below(first, size_t(last - first), hi_key);
                             sums[2*g]     += kept[hi] - kept[lo];
                             sums[2*g + 1] += all[hi] - all[lo];
                         }

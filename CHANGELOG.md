@@ -49,6 +49,19 @@ Each release's section becomes the notes of its GitHub release, and
   random access to them afterwards; with larger pages (e.g. Apple silicon
   under Asahi Linux) they are not, as there filling huge pages cost more than
   they gained. The arrays are ordinary numpy arrays as before.
+- Threaded extraction no longer spends most of its kernel time zeroing huge
+  pages that are thrown away. When several threads first touch the same 2 MiB
+  of an output array at once, the kernel zeroes a huge page for each and
+  keeps one; with 8 threads 3.6 to 4.4 were zeroed per page kept. What will
+  get huge pages is now filled before extraction, by the same number of
+  threads, each taking whole pages: a whole-dataset query with 8 threads took
+  0.41 s instead of 0.66-0.71 s with numpy's arrays (4 KiB pages, free
+  memory). Single-threaded extraction does not fill ahead.
+- The memory of output arrays of up to 32 MiB is kept when they are freed,
+  up to 128 MiB in all, and reused by the next query, as malloc's heap did
+  for numpy's arrays: repeated queries of a few to tens of MiB no longer
+  fault in their output memory every time. `opentimspy_cpp.release_kept_memory()`
+  returns it to the system.
 
 ## 1.2.3 (2026-11-03)
 

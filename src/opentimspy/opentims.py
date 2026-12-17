@@ -47,17 +47,21 @@ def _empty_arrays(specs):
     pages, and with the kernel's default settings writing to them then stalls
     on defragmenting RAM whenever it is fragmented (2-6x slower extraction on
     such a machine). Instead the arrays are marked only as far as free huge
-    pages reach (see huge_page_budget in opentims_pybind11.cpp), one budget for
-    all of them.
+    pages reach, and what will get huge pages is populated up front, so that
+    extraction threads do not fault on the same huge pages at once; the
+    memory of dead arrays is kept for reuse, up to a limit (see
+    huge_page_budgets and MappingCache in opentims_pybind11.cpp). One pair of
+    budgets for all of them.
     """
-    budget = opentimspy.opentimspy_cpp.huge_page_budget()
+    mark, fill = opentimspy.opentimspy_cpp.huge_page_budgets()
     arrays = []
     for shape, dtype, order in specs:
         shape = (shape,) if np.ndim(shape) == 0 else tuple(shape)
-        flat, hinted = opentimspy.opentimspy_cpp.empty_array(
-            int(np.prod(shape, dtype=np.int64)), np.dtype(dtype), budget
+        flat, hinted, filled = opentimspy.opentimspy_cpp.empty_array(
+            int(np.prod(shape, dtype=np.int64)), np.dtype(dtype), mark, fill
         )
-        budget -= hinted
+        mark -= hinted
+        fill -= filled
         arrays.append(flat.reshape(shape, order=order))
     return arrays
 

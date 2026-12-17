@@ -128,8 +128,18 @@ class TimsFrame
     // of peaks in scan s (header 0 and the last scan's count are implicit). Peak
     // data follows: interleaved TOF deltas and intensities, 2 words per peak.
     // Each word is stored as four byte planes (data.bytes0..3).
+    // The scans a run of decode_run() covered: count runs of lengths[r] peaks
+    // in scan scans[r], in order. Room for n entries is enough.
+    struct ScanRuns
+    {
+        uint32_t* scans;
+        uint32_t* lengths;
+        uint32_t count;
+    };
+
     void decode_run(const DecompressedView& data, PeakCursor& cursor,
-                    uint32_t* scan_ids, uint32_t* tofs, uint32_t* intensities, uint32_t n) const;
+                    uint32_t* scan_ids, uint32_t* tofs, uint32_t* intensities, uint32_t n,
+                    ScanRuns* runs = nullptr) const;
 
     // Calls visit(scan_id, tof, corrected_intensity) for every peak of a decompressed
     // frame, in storage order.
@@ -138,6 +148,8 @@ class TimsFrame
 
     [[noreturn]] void throw_corrupted(const char* what) const;
 
+    // Writes the requested columns (null pointers are skipped). `stream`: with
+    // stores that bypass the caches, for outputs far larger than them.
     void decode(const DecompressedView& data,
                 uint32_t* frame_ids,
                 uint32_t* scan_ids,
@@ -145,7 +157,14 @@ class TimsFrame
                 uint32_t* intensities,
                 double* mzs,
                 double* inv_ion_mobilities,
-                double* retention_times) const;
+                double* retention_times,
+                bool stream = false) const;
+    void decode_fused(const DecompressedView& data,
+                      uint32_t* frame_ids, uint32_t* scan_ids, uint32_t* tofs, uint32_t* intensities,
+                      double* mzs, double* inv_ion_mobilities, double* retention_times, bool stream) const;
+    void decode_by_columns(const DecompressedView& data,
+                           uint32_t* frame_ids, uint32_t* scan_ids, uint32_t* tofs, uint32_t* intensities,
+                           double* mzs, double* inv_ion_mobilities, double* retention_times) const;
 
     const uint64_t tims_bin_offset; ///< Byte offset of the compressed frame within analysis.tdf_bin
 
@@ -344,7 +363,7 @@ OPENTIMS_FORCE_INLINE void TimsFrame::for_each_peak(Visitor&& visit, char* decom
     std::unique_ptr<char[]> own_buffer;
     if(decompression_buffer == nullptr)
     {
-        own_buffer = std::make_unique<char[]>(data_size_bytes());
+        own_buffer.reset(new char[data_size_bytes()]);  // not zeroed: decompression writes it
         decompression_buffer = own_buffer.get();
     }
     std::unique_ptr<ZSTD_DCtx, decltype(&ZSTD_freeDCtx)> own_ctx(nullptr, &ZSTD_freeDCtx);

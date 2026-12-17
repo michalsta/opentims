@@ -48,8 +48,10 @@
 #define OPENTIMS_SIMD_RESTRICT __restrict__
 #endif
 
-#if !OPENTIMS_SIMD_X86
 #include <cmath>
+#include <cstring>
+#if OPENTIMS_SIMD_X86
+#include <immintrin.h>
 #endif
 
 // A multiply-add must not be fused: the levels with FMA would round
@@ -227,6 +229,100 @@ void correct_unclamped(uint32_t* v, std::size_t n, double c)
 
 #endif
 
+// ---- Streaming stores. ----
+
+#if OPENTIMS_SIMD_X86
+
+// The widest vector of the level: aligned non-temporal stores need its alignment.
+#if defined(__AVX512F__)
+using SVec = __m512i;
+inline SVec s_loadu(const void* p) { return _mm512_loadu_si512(p); }
+inline void s_stream(void* p, SVec v) { _mm512_stream_si512(static_cast<SVec*>(p), v); }
+inline SVec s_set32(uint32_t v) { return _mm512_set1_epi32(int(v)); }
+inline SVec s_set64(uint64_t v) { return _mm512_set1_epi64((long long)v); }
+#elif defined(__AVX__)
+using SVec = __m256i;
+inline SVec s_loadu(const void* p) { return _mm256_loadu_si256(static_cast<const SVec*>(p)); }
+inline void s_stream(void* p, SVec v) { _mm256_stream_si256(static_cast<SVec*>(p), v); }
+inline SVec s_set32(uint32_t v) { return _mm256_set1_epi32(int(v)); }
+inline SVec s_set64(uint64_t v) { return _mm256_set1_epi64x((long long)v); }
+#else
+using SVec = __m128i;
+inline SVec s_loadu(const void* p) { return _mm_loadu_si128(static_cast<const SVec*>(p)); }
+inline void s_stream(void* p, SVec v) { _mm_stream_si128(static_cast<SVec*>(p), v); }
+inline SVec s_set32(uint32_t v) { return _mm_set1_epi32(int(v)); }
+inline SVec s_set64(uint64_t v) { return _mm_set1_epi64x((long long)v); }
+#endif
+constexpr std::size_t svec_bytes = sizeof(SVec);
+
+inline bool s_aligned(const void* p) { return (reinterpret_cast<std::uintptr_t>(p) & (svec_bytes - 1)) == 0; }
+
+void stream_copy32(uint32_t* dst, const uint32_t* src, std::size_t n)
+{
+    std::size_t i = 0;
+    for(; i < n && !s_aligned(dst + i); i++)
+        dst[i] = src[i];
+    constexpr std::size_t step = svec_bytes / 4;
+    for(; i + step <= n; i += step)
+        s_stream(dst + i, s_loadu(src + i));
+    for(; i < n; i++)
+        dst[i] = src[i];
+}
+
+void stream_fill32(uint32_t* dst, uint32_t value, std::size_t n)
+{
+    std::size_t i = 0;
+    for(; i < n && !s_aligned(dst + i); i++)
+        dst[i] = value;
+    constexpr std::size_t step = svec_bytes / 4;
+    const SVec v = s_set32(value);
+    for(; i + step <= n; i += step)
+        s_stream(dst + i, v);
+    for(; i < n; i++)
+        dst[i] = value;
+}
+
+void stream_fill64(double* dst, double value, std::size_t n)
+{
+    std::size_t i = 0;
+    for(; i < n && !s_aligned(dst + i); i++)
+        dst[i] = value;
+    constexpr std::size_t step = svec_bytes / 8;
+    uint64_t bits;
+    std::memcpy(&bits, &value, 8);
+    const SVec v = s_set64(bits);
+    for(; i + step <= n; i += step)
+        s_stream(dst + i, v);
+    for(; i < n; i++)
+        dst[i] = value;
+}
+
+void stream_fence() { _mm_sfence(); }
+
+#else  // no non-temporal stores: plain loops
+
+void stream_copy32(uint32_t* dst, const uint32_t* src, std::size_t n)
+{
+    if(n > 0)
+        std::memcpy(dst, src, n * 4);
+}
+
+void stream_fill32(uint32_t* OPENTIMS_SIMD_RESTRICT dst, uint32_t value, std::size_t n)
+{
+    for(std::size_t i = 0; i < n; i++)
+        dst[i] = value;
+}
+
+void stream_fill64(double* OPENTIMS_SIMD_RESTRICT dst, double value, std::size_t n)
+{
+    for(std::size_t i = 0; i < n; i++)
+        dst[i] = value;
+}
+
+void stream_fence() {}
+
+#endif
+
 void correct(uint32_t* v, std::size_t n, double c)
 {
     if(needs_clamping(c))
@@ -268,7 +364,9 @@ constexpr std::size_t lanes()
 }  // anonymous namespace
 
 extern const DecodeKernels kernels;
-extern const DecodeKernels kernels = { &unshuffle, &unshuffle_pairs, &correct, isa_name(), lanes() };
+extern const DecodeKernels kernels = { &unshuffle, &unshuffle_pairs, &correct,
+                                       &stream_copy32, &stream_fill32, &stream_fill64, &stream_fence,
+                                       isa_name(), lanes() };
 
 }  // namespace OPENTIMS_SIMD_NS
 }  // namespace opentims_simd

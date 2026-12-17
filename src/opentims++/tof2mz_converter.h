@@ -31,6 +31,10 @@ class Tof2MzConverter
     virtual void inverse_convert(uint32_t frame_id, uint32_t* tofs, const double* mzs, uint32_t size) = 0;
     virtual ~Tof2MzConverter();
     virtual std::string description();
+    //! Whether convert() is cheap enough to call on small pieces of a frame
+    //! (a chunk of peaks, or one value per scan): no locks, no calls into a
+    //! library. Extraction then converts while a chunk is still in L1.
+    virtual bool cheap_to_call() const { return false; }
 };
 
 class ErrorTof2MzConverter : public Tof2MzConverter
@@ -72,6 +76,7 @@ class BrukerTof2MzConverter final : public Tof2MzConverter
 
     //! Whether conversion uses the lookup table (and so does not call Bruker's library).
     bool uses_lookup_table() const { return use_lookup_table; }
+    bool cheap_to_call() const override { return use_lookup_table; }
 
     BrukerTof2MzConverter(TimsDataHandle& TDH, const std::string& lib_path, pressure_compensation_strategy pcs = NoPressureCompensation);
     ~BrukerTof2MzConverter();
@@ -140,6 +145,8 @@ class OpenSourceTof2MzConverter : public Tof2MzConverter
 public:
     OpenSourceTof2MzConverter(double mz_min, double mz_max, uint32_t tof_max_index,
                               bool is_otof_control = false);
+
+    bool cheap_to_call() const override { return true; }
 
     void convert(uint32_t frame_id, double* mzs, const double* tofs, uint32_t size) override;
     void convert(uint32_t frame_id, double* mzs, const uint32_t* tofs, uint32_t size) override;

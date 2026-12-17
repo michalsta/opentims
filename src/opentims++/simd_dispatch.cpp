@@ -189,6 +189,37 @@ const DecodeKernels& baseline_kernels()
     return level_baseline::kernels;
 }
 
+namespace
+{
+// Below it, ordinary stores won when measured (outputs reused from the caches);
+// above about 54 MiB streaming did, on Alder Lake and Tiger Lake.
+constexpr std::size_t default_stream_min_bytes = std::size_t(48) << 20;
+
+std::atomic<std::size_t>& stream_min_bytes_setting()
+{
+    static std::atomic<std::size_t> value([]
+    {
+        const char* e = std::getenv("OPENTIMS_STREAM_MIN_BYTES");
+        if(e == nullptr || *e == '\0')
+            return default_stream_min_bytes;
+        char* end = nullptr;
+        const unsigned long long v = std::strtoull(e, &end, 10);
+        return (end != nullptr && *end == '\0') ? std::size_t(v) : default_stream_min_bytes;
+    }());
+    return value;
+}
+}
+
+std::size_t stream_min_bytes()
+{
+    return stream_min_bytes_setting().load(std::memory_order_relaxed);
+}
+
+void set_stream_min_bytes(std::size_t bytes)
+{
+    stream_min_bytes_setting().store(bytes, std::memory_order_relaxed);
+}
+
 SimdLevel current_simd_level()
 {
     return selection().level;

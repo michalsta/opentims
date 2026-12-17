@@ -27,6 +27,9 @@
 
 
 #include "platform.h"
+#if defined(OPENTIMS_UNIX)
+#include <sys/mman.h>   // mincore
+#endif
 #ifdef OPENTIMS_BUILDING_R
 #include <zstd.h>
 #else
@@ -148,7 +151,7 @@ void TimsFrame::decompress(char* decompression_buffer, ZSTD_DCtx* decomp_ctx)
     std::unique_ptr<char[]> own_buffer;
     if(decompression_buffer == nullptr)
     {
-        own_buffer = std::make_unique<char[]>(data_size_bytes());
+        own_buffer.reset(new char[data_size_bytes()]);  // not zeroed: decompression writes it
         decompression_buffer = own_buffer.get();
     }
     cached = decompress_into(decompression_buffer, decomp_ctx != nullptr ? decomp_ctx : parent_tdh.zstd_dctx.get());
@@ -200,7 +203,7 @@ void TimsFrame::save_to_buffs(uint32_t* frame_ids,
     std::unique_ptr<char[]> own_buffer;
     if(decompression_buffer == nullptr)
     {
-        own_buffer = std::make_unique<char[]>(data_size_bytes());
+        own_buffer.reset(new char[data_size_bytes()]);  // not zeroed: decompression writes it
         decompression_buffer = own_buffer.get();
     }
     std::unique_ptr<ZSTD_DCtx, decltype(&ZSTD_freeDCtx)> own_ctx(nullptr, &ZSTD_freeDCtx);
@@ -216,7 +219,8 @@ void TimsFrame::save_to_buffs(uint32_t* frame_ids,
 }
 
 void TimsFrame::decode_run(const DecompressedView& data, PeakCursor& cursor,
-                           uint32_t* scan_ids, uint32_t* tofs, uint32_t* intensities, uint32_t n) const
+                           uint32_t* scan_ids, uint32_t* tofs, uint32_t* intensities, uint32_t n,
+                           ScanRuns* runs) const
 {
     // The un-shuffling comes from the baseline build at every level: the byte
     // interleave measured fastest with 128-bit unpacks (see baseline_kernels()).
@@ -252,12 +256,20 @@ void TimsFrame::decode_run(const DecompressedView& data, PeakCursor& cursor,
         cursor.accum_tof = static_cast<uint32_t>(-1);
     };
 
+    if(runs != nullptr)
+        runs->count = 0;
     uint32_t i = 0;
     while(i < n)
     {
         while(cursor.left == 0)
             next_scan();
         const uint32_t k = std::min(cursor.left, n - i);
+        if(runs != nullptr)
+        {
+            runs->scans[runs->count] = cursor.scan;
+            runs->lengths[runs->count] = k;
+            runs->count++;
+        }
         uint32_t accum = cursor.accum_tof;
         uint32_t* t = tofs + i;
         for(uint32_t j = 0; j < k; j++)
@@ -287,8 +299,115 @@ void TimsFrame::decode(const DecompressedView& data,
                        uint32_t* intensities,
                        double* mzs,
                        double* inv_ion_mobilities,
-                       double* retention_times) const
+                       double* retention_times,
+                       bool stream) const
 {
+    Tof2MzConverter& tof2mz = *parent_tdh.tof2mz_converter;
+    Scan2InvIonMobilityConverter& scan2im = *parent_tdh.scan2inv_ion_mobility_converter;
+    if((mzs == nullptr || tof2mz.cheap_to_call()) && (inv_ion_mobilities == nullptr || scan2im.cheap_to_call()))
+        decode_fused(data, frame_ids, scan_ids, tofs, intensities, mzs, inv_ion_mobilities, retention_times, stream);
+    else
+        decode_by_columns(data, frame_ids, scan_ids, tofs, intensities, mzs, inv_ion_mobilities, retention_times);
+}
+
+void TimsFrame::decode_fused(const DecompressedView& data,
+                             uint32_t* frame_ids,
+                             uint32_t* scan_ids,
+                             uint32_t* tofs,
+                             uint32_t* intensities,
+                             double* mzs,
+                             double* inv_ion_mobilities,
+                             double* retention_times,
+                             bool stream) const
+{
+    // A chunk of peaks at a time, in L1: decoded, then converted (m/z per peak,
+    // 1/K0 once per scan), then each requested column written to its output
+    // once - with stores that bypass the caches if `stream`, for outputs far
+    // larger than them.
+    const opentims_simd::DecodeKernels& kernels = opentims_simd::decode_kernels();
+    Tof2MzConverter& tof2mz = *parent_tdh.tof2mz_converter;
+    Scan2InvIonMobilityConverter& scan2im = *parent_tdh.scan2inv_ion_mobility_converter;
+
+    constexpr uint32_t chunk_size = 1024;
+    uint32_t c_scans[chunk_size], c_tofs[chunk_size], c_intensities[chunk_size];
+    uint32_t run_scans[chunk_size], run_lengths[chunk_size];
+    double c_doubles[chunk_size];
+    ScanRuns runs{run_scans, run_lengths, 0};
+
+    const uint32_t nnum_peaks = num_peaks;
+    PeakCursor cursor;
+    while(cursor.peak < nnum_peaks)
+    {
+        const uint32_t at = cursor.peak;
+        const uint32_t n = std::min(chunk_size, nnum_peaks - at);
+        // Without streaming, decode straight into the outputs present.
+        uint32_t* d_scans = (!stream && scan_ids != nullptr) ? scan_ids + at : c_scans;
+        uint32_t* d_tofs = (!stream && tofs != nullptr) ? tofs + at : c_tofs;
+        uint32_t* d_intensities = (!stream && intensities != nullptr) ? intensities + at : c_intensities;
+        decode_run(data, cursor, scan_ids != nullptr ? d_scans : nullptr, d_tofs, d_intensities, n,
+                   inv_ion_mobilities != nullptr ? &runs : nullptr);
+        if(stream)
+        {
+            if(scan_ids != nullptr)
+                kernels.stream_copy32(scan_ids + at, c_scans, n);
+            if(tofs != nullptr)
+                kernels.stream_copy32(tofs + at, c_tofs, n);
+            if(intensities != nullptr)
+                kernels.stream_copy32(intensities + at, c_intensities, n);
+        }
+        if(mzs != nullptr)
+        {
+            if(stream)
+            {
+                tof2mz.convert(id, c_doubles, d_tofs, n);
+                kernels.stream_copy32(reinterpret_cast<uint32_t*>(mzs + at), reinterpret_cast<const uint32_t*>(c_doubles), 2 * size_t(n));
+            }
+            else
+                tof2mz.convert(id, mzs + at, d_tofs, n);
+        }
+        if(inv_ion_mobilities != nullptr)
+        {
+            scan2im.convert(id, c_doubles, run_scans, runs.count);
+            double* out = inv_ion_mobilities + at;
+            for(uint32_t r = 0; r < runs.count; r++)
+            {
+                if(stream)
+                    kernels.stream_fill64(out, c_doubles[r], run_lengths[r]);
+                else
+                    std::fill_n(out, run_lengths[r], c_doubles[r]);
+                out += run_lengths[r];
+            }
+        }
+    }
+
+    if(frame_ids != nullptr)
+    {
+        if(stream)
+            kernels.stream_fill32(frame_ids, id, nnum_peaks);
+        else
+            std::fill_n(frame_ids, nnum_peaks, id);
+    }
+    if(retention_times != nullptr)
+    {
+        if(stream)
+            kernels.stream_fill64(retention_times, time, nnum_peaks);
+        else
+            std::fill_n(retention_times, nnum_peaks, time);
+    }
+    if(stream)
+        kernels.stream_fence();
+}
+
+void TimsFrame::decode_by_columns(const DecompressedView& data,
+                                  uint32_t* frame_ids,
+                                  uint32_t* scan_ids,
+                                  uint32_t* tofs,
+                                  uint32_t* intensities,
+                                  double* mzs,
+                                  double* inv_ion_mobilities,
+                                  double* retention_times) const
+{
+    // For converters that call Bruker's library: once per frame, as it takes a lock.
     std::unique_ptr<uint32_t[]> scan_ids_hndl;
     std::unique_ptr<uint32_t[]> tofs_hndl;
     std::unique_ptr<uint32_t[]> intensities_hndl;
@@ -311,8 +430,6 @@ void TimsFrame::decode(const DecompressedView& data,
 
     const uint32_t nnum_peaks = num_peaks;
 
-    // Straight into the output arrays, in chunks that stay in L1 between
-    // un-shuffling, correction and the TOF sums.
     constexpr uint32_t chunk_size = 2048;
     PeakCursor cursor;
     while(cursor.peak < nnum_peaks)
@@ -326,12 +443,10 @@ void TimsFrame::decode(const DecompressedView& data,
         parent_tdh.tof2mz_converter->convert(id, mzs, tofs, nnum_peaks);
 
     if(frame_ids != nullptr)
-        for(size_t idx = 0; idx < nnum_peaks; idx++)
-            frame_ids[idx] = id;
+        std::fill_n(frame_ids, nnum_peaks, id);
 
     if(retention_times != nullptr)
-        for(size_t idx = 0; idx < nnum_peaks; idx++)
-            retention_times[idx] = time;
+        std::fill_n(retention_times, nnum_peaks, time);
 
     if(inv_ion_mobilities != nullptr)
         parent_tdh.scan2inv_ion_mobility_converter->convert(id, inv_ion_mobilities, scan_ids, nnum_peaks);
@@ -392,7 +507,7 @@ void TimsDataHandle::init(pressure_compensation_strategy pcs,
         _max_frame_id = (std::max)(_max_frame_id, it->first);
         decomp_buffer_size = (std::max)(decomp_buffer_size, it->second.data_size_bytes());
     }
-    decompression_buffer = std::make_unique<char[]>(decomp_buffer_size);
+    decompression_buffer.reset(new char[decomp_buffer_size]);  // not zeroed: decompression writes it
 
     zstd_dctx.reset(ZSTD_createDCtx());
 
@@ -702,6 +817,33 @@ void TimsDataHandle::extract_frames_contiguous(const uint32_t* indexes,
 }
 
 
+namespace {
+
+// Whether the page holding p is in memory. Streaming stores pay off for memory
+// written before (an ordinary store first reads the line from RAM), and lose
+// on memory touched for the first time (the kernel zeroes a new page through
+// the caches, where an ordinary store then finds it).
+bool page_resident(const void* p)
+{
+#if defined(OPENTIMS_UNIX)
+    static const long page = sysconf(_SC_PAGESIZE);
+    if(page <= 0)
+        return false;
+    void* start = reinterpret_cast<void*>(reinterpret_cast<std::uintptr_t>(p) & ~std::uintptr_t(page - 1));
+#if defined(__APPLE__)
+    char vec = 0;
+#else
+    unsigned char vec = 0;
+#endif
+    return mincore(start, size_t(page), &vec) == 0 && (vec & 1) != 0;
+#else
+    (void)p;
+    return false;   // not checked: no streaming
+#endif
+}
+
+} // anonymous namespace
+
 void TimsDataHandle::decode_frames(const uint32_t* indexes,
                                    size_t no_indexes,
                                    const std::vector<FrameOutput>& outputs)
@@ -752,16 +894,65 @@ void TimsDataHandle::decode_frames(const uint32_t* indexes,
         ThreadingManager::get_instance().set_opentims_threading();
     const size_t n_threads = (std::min)(ThreadingManager::get_instance().get_no_opentims_threads(), to_decode.size());
 
+    // Outputs far larger than the caches are written with stores that bypass
+    // them: an ordinary store first reads the line it writes from memory.
+    size_t out_bytes = 0;
+    for(const auto& task : to_decode)
+    {
+        const FrameOutput& o = task.output;
+        const size_t per_peak = 4 * ((o.frame_ids != nullptr) + (o.scan_ids != nullptr) + (o.tofs != nullptr) + (o.intensities != nullptr))
+                              + 8 * ((o.mzs != nullptr) + (o.inv_ion_mobilities != nullptr) + (o.retention_times != nullptr));
+        out_bytes += per_peak * frame_descs.at(task.frame_id).num_peaks;
+    }
+    bool stream = false;
+    if(!to_decode.empty() && out_bytes >= opentims_simd::stream_min_bytes())
+    {
+        // Sample the outputs' pages, spread over the frames.
+        const size_t samples = (std::min)(to_decode.size(), size_t(32));
+        size_t resident = 0, checked = 0;
+        for(size_t i = 0; i < samples; i++)
+        {
+            const FrameOutput& o = to_decode[i * to_decode.size() / samples].output;
+            for(const void* p : {static_cast<const void*>(o.frame_ids), static_cast<const void*>(o.scan_ids),
+                                 static_cast<const void*>(o.tofs), static_cast<const void*>(o.intensities),
+                                 static_cast<const void*>(o.mzs), static_cast<const void*>(o.inv_ion_mobilities),
+                                 static_cast<const void*>(o.retention_times)})
+                if(p != nullptr)
+                {
+                    checked++;
+                    resident += page_resident(p);
+                }
+        }
+        stream = checked > 0 && 4 * resident >= 3 * checked;
+    }
+
+    auto frame_has_peaks = [](const TimsFrame& frame)
+    {
+        if(frame.num_peaks == 0)
+            return false;
+        if(frame.num_scans == 0)
+            throw_corrupted_frame(frame.id, "has peaks, but no scans");
+        return true;
+    };
+    auto decode_into = [](const TimsFrame& frame, const TimsFrame::DecompressedView& data,
+                          const FrameOutput& out, bool streaming)
+    {
+        frame.decode(data, out.frame_ids, out.scan_ids, out.tofs, out.intensities,
+                     out.mzs, out.inv_ion_mobilities, out.retention_times, streaming);
+    };
+
     if(n_threads <= 1)
     {
         ThreadingManager::get_instance().set_converter_threading();
         // Uses data cached by TimsFrame::decompress(), if any.
         for(const auto& task : to_decode)
         {
-            const FrameOutput& out = task.output;
-            frame_descs.at(task.frame_id).save_to_buffs(
-                out.frame_ids, out.scan_ids, out.tofs, out.intensities,
-                out.mzs, out.inv_ion_mobilities, out.retention_times, zstd_dctx.get());
+            const TimsFrame& frame = frame_descs.at(task.frame_id);
+            if(!frame_has_peaks(frame))
+                continue;
+            decode_into(frame, frame.cached.bytes0 != nullptr ? frame.cached
+                                   : frame.decompress_into(decompression_buffer.get(), zstd_dctx.get()),
+                        task.output, stream);
         }
     }
     else
@@ -773,11 +964,8 @@ void TimsDataHandle::decode_frames(const uint32_t* indexes,
         run_on_frames(ids.data(), ids.size(), n_threads,
             [&](size_t k, const TimsFrame& frame, char* buffer, ZSTD_DCtx* ctx)
             {
-                const FrameOutput& out = to_decode[k].output;
-                frame.save_to_buffs(
-                    out.frame_ids, out.scan_ids, out.tofs, out.intensities,
-                    out.mzs, out.inv_ion_mobilities, out.retention_times,
-                    buffer, ctx);
+                if(frame_has_peaks(frame))
+                    decode_into(frame, frame.decompress_into(buffer, ctx), to_decode[k].output, stream);
             });
     }
 
@@ -811,7 +999,7 @@ void TimsDataHandle::run_on_frames(const uint32_t* indexes,
         std::unique_ptr<ZSTD_DCtx, decltype(&ZSTD_freeDCtx)> zstd(ZSTD_createDCtx(), &ZSTD_freeDCtx);
         if(!zstd)
             throw std::bad_alloc();
-        std::unique_ptr<char[]> decomp_buffer = std::make_unique<char[]>(decomp_buffer_size);
+        std::unique_ptr<char[]> decomp_buffer(new char[decomp_buffer_size]);  // not zeroed: decompression writes it
         for(size_t k = 0; k < no_indexes; k++)
             visit(k, frame_descs.at(indexes[k]), decomp_buffer.get(), zstd.get());
         return;
@@ -870,7 +1058,11 @@ void TimsDataHandle::run_on_frames(const uint32_t* indexes,
         try
         {
             std::unique_ptr<ZSTD_DCtx, decltype(&ZSTD_freeDCtx)> zstd(ZSTD_createDCtx(), &ZSTD_freeDCtx);
-            std::unique_ptr<char[]> decomp_buffer = std::make_unique<char[]>(decomp_buffer_size);
+            if(!zstd)
+                throw std::bad_alloc();
+            // Not zeroed: decompression writes it. Zeroing a buffer for the largest
+            // frame, per thread and call, cost more than decoding a few small frames.
+            std::unique_ptr<char[]> decomp_buffer(new char[decomp_buffer_size]);
             while(!failed)
             {
                 const size_t task = next_task.fetch_add(1);
@@ -943,33 +1135,154 @@ void TimsDataHandle::sum_intensity_in_tof_ranges(const uint32_t* frame_ids,
     for_each_frame(frame_ids, no_frames,
         [&](size_t k, const TimsFrame& frame, char* buffer, ZSTD_DCtx* ctx)
         {
-            // Sums stay local until the frame is done: adding into result per peak would
-            // have threads on neighbouring frames contending for the same cache lines.
+            // Within a scan, TOFs increase (deltas are positive), so a region's
+            // peaks in a scan are a contiguous run: with running sums of the
+            // scan's intensities, two binary searches and a difference, however
+            // many peaks. Scans where that costs more than visiting each peak for
+            // each region (few regions, few peaks), and scans whose TOFs do not
+            // increase (corrupt data), are summed peak by peak.
             std::vector<uint64_t> sums(2 * n_regions, 0);
-            // Peaks arrive scan by scan: load a scan's bounds once, not once per peak.
-            std::vector<int64_t> start(n_regions), stop(n_regions);
-            uint32_t current_scan = (std::numeric_limits<uint32_t>::max)();
-            frame.for_each_peak([&](uint32_t scan, uint32_t tof, uint32_t intensity)
+            const uint32_t n = frame.num_peaks;
+            if(n > 0)
             {
-                if(scan != current_scan)
+                // A window of peaks, per thread and reused across frames: decoded
+                // a chunk at a time, so that it stays in the caches. A scan not
+                // finished at the end of a chunk moves to the window's start and
+                // the next chunk is decoded behind it; the window grows only for
+                // scans longer than it.
+                constexpr uint32_t chunk = 4096;
+                struct Window
                 {
-                    current_scan = scan;
-                    for(size_t r = 0; r < n_regions; r++)
+                    size_t capacity = 0;
+                    std::unique_ptr<uint32_t[]> tofs, intensities;
+                    std::unique_ptr<uint64_t[]> all, kept;
+                    uint32_t run_scans[chunk], run_lengths[chunk];
+
+                    void reserve(size_t want, size_t keep)
                     {
-                        start[r] = tof_start[r * n_scans + scan];
-                        stop[r] = tof_stop[r * n_scans + scan];
+                        if(want <= capacity)
+                            return;
+                        const size_t cap = (std::max)(want, 2 * capacity);
+                        std::unique_ptr<uint32_t[]> t(new uint32_t[cap]), v(new uint32_t[cap]);  // not zeroed
+                        if(keep > 0)
+                        {
+                            std::memcpy(t.get(), tofs.get(), keep * sizeof(uint32_t));
+                            std::memcpy(v.get(), intensities.get(), keep * sizeof(uint32_t));
+                        }
+                        tofs = std::move(t);
+                        intensities = std::move(v);
+                        all.reset(new uint64_t[cap + 1]);
+                        kept.reset(new uint64_t[cap + 1]);
+                        capacity = cap;
                     }
-                }
-                const int64_t t = tof;
-                const uint64_t v = intensity;
-                const uint64_t kept = v >= min_intensity;
-                for(size_t r = 0; r < n_regions; r++)
+                };
+                thread_local std::unique_ptr<Window> window_holder;
+                if(!window_holder)
+                    window_holder.reset(new Window());
+                Window& w = *window_holder;
+                w.reserve(2 * chunk, 0);
+
+                auto below = [](uint32_t t, int64_t key) { return int64_t(t) < key; };
+                // Adds the peaks [b, e) of the window, all of scan `scan`, to the sums.
+                auto sum_scan = [&](uint32_t scan, uint32_t b, uint32_t e)
                 {
-                    const uint64_t inside = uint64_t(t >= start[r]) & uint64_t(t < stop[r]);
-                    sums[2*r]     += inside * kept * v;
-                    sums[2*r + 1] += inside * v;
+                    uint32_t* const tofs = w.tofs.get();
+                    const uint32_t* const intensities = w.intensities.get();
+                    uint64_t* const all = w.all.get();
+                    uint64_t* const kept = w.kept.get();
+                    const uint32_t len = e - b;
+                    const int64_t* scan_start = tof_start + scan;
+                    const int64_t* scan_stop = tof_stop + scan;
+
+                    // Peak by peak costs len * n_regions; the search, a pass over
+                    // the peaks plus about 2 * log2(len) steps per region.
+                    uint32_t log2_len = 0;
+                    while((uint32_t(1) << log2_len) < len)
+                        log2_len++;
+                    bool search = uint64_t(len) * n_regions > len + 3 * n_regions * (2 * uint64_t(log2_len) + 2);
+                    if(search)
+                    {
+                        // all[i + 1] - all[b], kept[...]: sums of intensities of the
+                        // scan's peaks up to i, all and those >= min_intensity.
+                        bool sorted = true;
+                        all[b] = kept[b] = 0;
+                        for(uint32_t i = b; i < e; i++)
+                        {
+                            const uint64_t v = intensities[i];
+                            all[i + 1] = all[i] + v;
+                            kept[i + 1] = kept[i] + (v >= min_intensity ? v : 0);
+                            if(i > b)
+                                sorted &= tofs[i - 1] <= tofs[i];
+                        }
+                        search = sorted;
+                    }
+                    if(search)
+                    {
+                        const uint32_t* first = tofs + b;
+                        const uint32_t* last = tofs + e;
+                        for(size_t g = 0; g < n_regions; g++)
+                        {
+                            const int64_t lo_key = scan_start[g * n_scans];
+                            const int64_t hi_key = scan_stop[g * n_scans];
+                            if(hi_key <= lo_key)
+                                continue;
+                            const size_t lo = b + size_t(std::lower_bound(first, last, lo_key, below) - first);
+                            const size_t hi = b + size_t(std::lower_bound(first, last, hi_key, below) - first);
+                            sums[2*g]     += kept[hi] - kept[lo];
+                            sums[2*g + 1] += all[hi] - all[lo];
+                        }
+                    }
+                    else
+                        for(size_t g = 0; g < n_regions; g++)
+                        {
+                            const int64_t lo_key = scan_start[g * n_scans];
+                            const int64_t hi_key = scan_stop[g * n_scans];
+                            uint64_t s_kept = 0, s_all = 0;
+                            for(uint32_t i = b; i < e; i++)
+                            {
+                                const int64_t t = tofs[i];
+                                const uint64_t v = intensities[i];
+                                const uint64_t inside = uint64_t(t >= lo_key) & uint64_t(t < hi_key);
+                                s_all  += inside * v;
+                                s_kept += inside * uint64_t(v >= min_intensity) * v;
+                            }
+                            sums[2*g]     += s_kept;
+                            sums[2*g + 1] += s_all;
+                        }
+                };
+
+                const TimsFrame::DecompressedView data = frame.decompress_into(buffer, ctx);
+                TimsFrame::PeakCursor cursor;
+                TimsFrame::ScanRuns runs{w.run_scans, w.run_lengths, 0};
+                uint32_t pending = 0;   // peaks of an unfinished scan at the window's start
+                while(cursor.peak < n)
+                {
+                    const uint32_t m = (std::min)(chunk, n - cursor.peak);
+                    w.reserve(size_t(pending) + m, pending);
+                    frame.decode_run(data, cursor, nullptr, w.tofs.get() + pending, w.intensities.get() + pending, m, &runs);
+                    uint32_t b = 0;
+                    uint32_t carried = 0;
+                    for(uint32_t r = 0; r < runs.count; r++)
+                    {
+                        // The first run continues the unfinished scan, if any.
+                        const uint32_t e = b + runs.lengths[r] + (r == 0 ? pending : 0);
+                        if(r + 1 == runs.count && cursor.left > 0)
+                        {
+                            // Not finished: keep it for the next chunk.
+                            if(b > 0)
+                            {
+                                std::memmove(w.tofs.get(), w.tofs.get() + b, (e - b) * sizeof(uint32_t));
+                                std::memmove(w.intensities.get(), w.intensities.get() + b, (e - b) * sizeof(uint32_t));
+                            }
+                            carried = e - b;
+                            break;
+                        }
+                        sum_scan(runs.scans[r], b, e);
+                        b = e;
+                    }
+                    pending = carried;
                 }
-            }, buffer, ctx);
+            }
             std::copy(sums.begin(), sums.end(), result + k * n_regions * 2);
         });
 }

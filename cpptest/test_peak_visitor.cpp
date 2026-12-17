@@ -308,3 +308,152 @@ TEST(SumIntensityInTofRanges, UnknownFrameAndEmptyRequests)
     h.sum_intensity_in_tof_ranges(&first, 1, nullptr, nullptr, 0, n_scans, 0, out.data());
     EXPECT_EQ(out, (std::vector<uint64_t>{99, 99})); // no regions: nothing to write either
 }
+
+TEST(SumIntensityInTofRanges, ScansWithUnsortedOrRepeatedTofs)
+{
+    // Sums use binary search where a scan's TOFs increase; scans whose TOFs go
+    // down (deltas wrapping around, as corrupt data could have) or repeat must
+    // still give the brute-force sums.
+    ThreadCountGuard guard;
+    DatasetSpec spec;
+    std::mt19937 rng(77);
+    std::uniform_int_distribution<uint32_t> tof(0, 1000), intensity(1, 100);
+    for(uint32_t id = 1; id <= 3; id++)
+    {
+        FrameSpec f;
+        f.id = id;
+        f.time = id;
+        f.accumulation_time = id == 2 ? 37.5 : 100.0;
+        for(uint32_t s = 0; s < 9; s++)
+        {
+            std::vector<Peak> scan;
+            for(int i = 0; i < 200; i++)   // long enough for binary search
+                scan.push_back({tof(rng), intensity(rng)});
+            if(s % 3 == 1)
+                std::sort(scan.begin(), scan.end(), [](const Peak& a, const Peak& b) { return a.tof < b.tof; });
+            if(s % 3 == 2)
+            {
+                std::sort(scan.begin(), scan.end(), [](const Peak& a, const Peak& b) { return a.tof < b.tof; });
+                for(size_t i = 1; i < scan.size(); i += 2)
+                    scan[i].tof = scan[i - 1].tof;   // sorted, with repeats
+            }
+            f.scans.push_back(scan);
+        }
+        spec.frames.push_back(f);
+    }
+    TempDir tmp;
+    write_dataset(spec, tmp.path());
+    TimsDataHandle h(tmp.path().string());
+
+    const std::vector<uint32_t> ids = all_ids(spec);
+    const size_t n_scans = 9, n_regions = 40;  // enough for binary search on long scans
+    std::vector<int64_t> start(n_regions * n_scans), stop(n_regions * n_scans);
+    std::uniform_int_distribution<int64_t> bound(-10, 1010);
+    for(size_t i = 0; i < start.size(); i++)
+    {
+        start[i] = bound(rng);
+        stop[i] = bound(rng);
+        if(i % 4 != 0 && start[i] > stop[i])
+            std::swap(start[i], stop[i]);
+    }
+    for(uint64_t threshold : {uint64_t(0), uint64_t(50)})
+    {
+        std::vector<uint64_t> exp(ids.size() * n_regions * 2, 0);
+        for(size_t k = 0; k < ids.size(); k++)
+        {
+            const Columns c = expected_columns(spec, {ids[k]});
+            for(size_t i = 0; i < c.size(); i++)
+                for(size_t r = 0; r < n_regions; r++)
+                {
+                    const size_t at = r * n_scans + c.scan[i];
+                    if(int64_t(c.tof[i]) < start[at] || int64_t(c.tof[i]) >= stop[at])
+                        continue;
+                    exp[(k * n_regions + r) * 2 + 1] += c.intensity[i];
+                    if(c.intensity[i] >= threshold)
+                        exp[(k * n_regions + r) * 2] += c.intensity[i];
+                }
+        }
+        std::vector<uint64_t> got(exp.size(), 12345);
+        h.sum_intensity_in_tof_ranges(ids.data(), ids.size(), start.data(), stop.data(),
+                                      n_regions, n_scans, threshold, got.data());
+        EXPECT_EQ(got, exp) << "threshold " << threshold;
+    }
+}
+
+TEST(SumIntensityInTofRanges, ScansAcrossDecodingChunks)
+{
+    // Frames decoded in chunks of thousands of peaks: scans that straddle chunk
+    // boundaries, scans longer than the window (which must grow), empty scans
+    // and an unsorted long scan; few regions (summed peak by peak) and many
+    // (binary search), against brute force.
+    ThreadCountGuard guard;
+    DatasetSpec spec;
+    std::mt19937 rng(4242);
+    std::uniform_int_distribution<uint32_t> intensity(1, 1000);
+    const std::vector<std::vector<uint32_t>> scan_sizes = {
+        {3000, 5000, 0, 9000, 1, 4100, 0, 17000, 2},
+        {4096, 4096, 4095, 1, 4097, 0, 8192},
+        {20000}};
+    for(uint32_t id = 1; id <= scan_sizes.size(); id++)
+    {
+        FrameSpec f;
+        f.id = id;
+        f.time = id;
+        f.accumulation_time = id == 2 ? 99.953 : 100.0;
+        for(size_t s = 0; s < scan_sizes[id - 1].size(); s++)
+        {
+            const uint32_t size = scan_sizes[id - 1][s];
+            std::uniform_int_distribution<uint32_t> tof(0, 4 * size + 10);
+            std::vector<Peak> scan;
+            for(uint32_t i = 0; i < size; i++)
+                scan.push_back({tof(rng), intensity(rng)});
+            if(!(id == 1 && s == 3))   // frame 1, scan 3 stays unsorted
+                std::sort(scan.begin(), scan.end(), [](const Peak& a, const Peak& b) { return a.tof < b.tof; });
+            f.scans.push_back(scan);
+        }
+        spec.frames.push_back(f);
+    }
+    TempDir tmp;
+    write_dataset(spec, tmp.path());
+    TimsDataHandle h(tmp.path().string());
+
+    std::vector<uint32_t> ids = all_ids(spec);
+    ids.push_back(1);
+    const size_t n_scans = 9;
+    for(size_t n_regions : {size_t(2), size_t(50)})
+    {
+        std::vector<int64_t> start(n_regions * n_scans), stop(n_regions * n_scans);
+        std::uniform_int_distribution<int64_t> bound(-10, 80000);
+        for(size_t i = 0; i < start.size(); i++)
+        {
+            start[i] = bound(rng);
+            stop[i] = bound(rng);
+            if(i % 5 != 0 && start[i] > stop[i])
+                std::swap(start[i], stop[i]);
+        }
+        const uint64_t threshold = 300;
+        std::vector<uint64_t> exp(ids.size() * n_regions * 2, 0);
+        for(size_t k = 0; k < ids.size(); k++)
+        {
+            const Columns c = expected_columns(spec, {ids[k]});
+            for(size_t i = 0; i < c.size(); i++)
+                for(size_t r = 0; r < n_regions; r++)
+                {
+                    const size_t at = r * n_scans + c.scan[i];
+                    if(int64_t(c.tof[i]) < start[at] || int64_t(c.tof[i]) >= stop[at])
+                        continue;
+                    exp[(k * n_regions + r) * 2 + 1] += c.intensity[i];
+                    if(c.intensity[i] >= threshold)
+                        exp[(k * n_regions + r) * 2] += c.intensity[i];
+                }
+        }
+        for(size_t n_threads : {1, 3})
+        {
+            ThreadingManager::get_instance().set_num_threads(n_threads);
+            std::vector<uint64_t> got(exp.size(), 12345);
+            h.sum_intensity_in_tof_ranges(ids.data(), ids.size(), start.data(), stop.data(),
+                                          n_regions, n_scans, threshold, got.data());
+            EXPECT_EQ(got, exp) << n_regions << " regions, " << n_threads << " threads";
+        }
+    }
+}

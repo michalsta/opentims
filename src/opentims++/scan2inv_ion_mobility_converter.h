@@ -43,6 +43,10 @@ class Scan2InvIonMobilityConverter
 
     virtual ~Scan2InvIonMobilityConverter();
     virtual std::string description() const;
+    //! Whether convert() is cheap enough to call on small pieces of a frame
+    //! (a chunk of peaks, or one value per scan): no locks, no calls into a
+    //! library. Extraction then converts while a chunk is still in L1.
+    virtual bool cheap_to_call() const { return false; }
 };
 
 class ErrorScan2InvIonMobilityConverter : public Scan2InvIonMobilityConverter
@@ -84,6 +88,7 @@ class BrukerScan2InvIonMobilityConverter final : public Scan2InvIonMobilityConve
 
     //! Whether conversion uses the lookup table (and so does not call Bruker's library).
     bool uses_lookup_table() const { return use_lookup_table; }
+    bool cheap_to_call() const override { return use_lookup_table; }
 
     BrukerScan2InvIonMobilityConverter(TimsDataHandle& TDH, const std::string& lib_path, pressure_compensation_strategy pcs = NoPressureCompensation);
     ~BrukerScan2InvIonMobilityConverter();
@@ -153,6 +158,8 @@ class OpenSourceScan2ImConverter : public Scan2InvIonMobilityConverter
 {
 public:
     OpenSourceScan2ImConverter(double im_min, double im_max, uint32_t scan_max_index);
+
+    bool cheap_to_call() const override { return true; }
 
     void convert(uint32_t frame_id, double* inv_ion_mobilities, const double* scans, uint32_t size) override;
     void convert(uint32_t frame_id, double* inv_ion_mobilities, const uint32_t* scans, uint32_t size) override;

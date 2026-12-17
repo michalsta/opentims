@@ -61,10 +61,25 @@ typedef void (*unshuffle_pairs_fn)(uint32_t* deltas, uint32_t* intensities,
     TimsFrame::correct_intensity. */
 typedef void (*correct_fn)(uint32_t* v, std::size_t n, double correction);
 
+//! dst[i] = src[i] for i < n, words of 4 bytes, by stores that bypass the
+//! caches where the target has them (x86's non-temporal stores; elsewhere a
+//! plain copy). For outputs far larger than the caches: an ordinary store first
+//! reads the line it writes from memory, which halves the write bandwidth.
+//! Call stream_fence() before other threads read what was written.
+typedef void (*stream_copy_fn)(uint32_t* dst, const uint32_t* src, std::size_t n);
+//! dst[i] = value for i < n, the same way.
+typedef void (*stream_fill32_fn)(uint32_t* dst, uint32_t value, std::size_t n);
+typedef void (*stream_fill64_fn)(double* dst, double value, std::size_t n);
+typedef void (*stream_fence_fn)();
+
 struct DecodeKernels {
     unshuffle_fn       unshuffle;
     unshuffle_pairs_fn unshuffle_pairs;
     correct_fn         correct_intensities;
+    stream_copy_fn     stream_copy32;
+    stream_fill32_fn   stream_fill32;
+    stream_fill64_fn   stream_fill64;
+    stream_fence_fn    stream_fence;
     const char*        name;    /*!< "sse2", "avx2", "neon", "... (plain loops)": what the correction is vectorised to. */
     std::size_t        lanes;   /*!< 32-bit lanes per vector register; 0 if this level was not built. */
 };
@@ -80,6 +95,12 @@ enum SimdLevel {
 
 //! The kernels selected for this machine: resolved on first call.
 const DecodeKernels& decode_kernels();
+
+//! Extractions writing at least this many bytes use streaming stores (see
+//! stream_copy32), if their output memory is already resident. Default 48 MiB,
+//! or the environment variable OPENTIMS_STREAM_MIN_BYTES; the setter is for tests.
+std::size_t stream_min_bytes();
+void set_stream_min_bytes(std::size_t bytes);
 
 //! The baseline build's kernels, whatever the selected level. The decoder takes
 //! its un-shuffling from here: the byte interleave compiles to 128-bit unpacks,

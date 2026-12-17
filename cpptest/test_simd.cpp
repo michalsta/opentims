@@ -21,6 +21,7 @@
 #include <gtest/gtest.h>
 
 #include "opentims.h"
+#include "thread_mgr.h"
 #include "simd_kernels.h"
 #include "dataset_builder.h"
 
@@ -258,5 +259,92 @@ TEST(Simd, ExtractionSameAtEveryLevel)
         EXPECT_EQ(g.tof, golden_baseline.tof) << simd_level_name(l);
         EXPECT_EQ(g.intensity, golden_baseline.intensity) << simd_level_name(l);
         EXPECT_EQ(g.scan, golden_baseline.scan) << simd_level_name(l);
+    }
+}
+
+TEST(Simd, FusedAndStreamedExtractionMatchExpected)
+{
+    // Every column subset, with and without streaming stores, at every level,
+    // single- and multi-threaded, with a repeated frame; output offsets of odd
+    // peak counts exercise the streaming kernels' unaligned heads and tails.
+    struct Restore
+    {
+        size_t threshold = stream_min_bytes();
+        ~Restore()
+        {
+            set_stream_min_bytes(threshold);
+            ThreadingManager::get_instance().set_num_threads(0);
+        }
+    } restore;
+    const DatasetSpec spec = chunky_dataset();
+    TempDir dir;
+    write_dataset(spec, dir / "chunky.d");
+    TimsDataHandle h((dir / "chunky.d").string());
+    const std::vector<uint32_t> ids = {1, 2, 3, 2};
+    const Columns exp = expected_columns(spec, ids);
+    const size_t n = exp.size();
+
+    LevelGuard guard;
+    for(SimdLevel l : available_levels())
+        for(size_t threshold : {size_t(0), std::numeric_limits<size_t>::max()})
+            for(size_t threads : {1, 3})
+                for(unsigned mask : {0x7Fu, 0x01u, 0x02u, 0x0Cu, 0x10u, 0x20u, 0x40u, 0x30u})
+                {
+                    ASSERT_TRUE(set_simd_level(l));
+                    set_stream_min_bytes(threshold);
+                    ThreadingManager::get_instance().set_num_threads(threads);
+                    Columns got;
+                    got.resize(n);
+                    auto col = [&](auto& v, unsigned bit) { return (mask & bit) ? v.data() : nullptr; };
+                    h.extract_frames(ids.data(), ids.size(),
+                                     col(got.frame, 0x01), col(got.scan, 0x02), col(got.tof, 0x04), col(got.intensity, 0x08),
+                                     col(got.mz, 0x10), col(got.inv_ion_mobility, 0x20), col(got.retention_time, 0x40));
+                    const std::string what = std::string(simd_level_name(l)) + (threshold == 0 ? " streamed" : "")
+                                           + ", " + std::to_string(threads) + " threads, columns " + std::to_string(mask);
+                    if(mask & 0x01) { EXPECT_EQ(got.frame, exp.frame) << what; }
+                    if(mask & 0x02) { EXPECT_EQ(got.scan, exp.scan) << what; }
+                    if(mask & 0x04) { EXPECT_EQ(got.tof, exp.tof) << what; }
+                    if(mask & 0x08) { EXPECT_EQ(got.intensity, exp.intensity) << what; }
+                    if(mask & 0x10) { EXPECT_EQ(got.mz, exp.mz) << what; }
+                    if(mask & 0x20) { EXPECT_EQ(got.inv_ion_mobility, exp.inv_ion_mobility) << what; }
+                    if(mask & 0x40) { EXPECT_EQ(got.retention_time, exp.retention_time) << what; }
+                }
+}
+
+TEST(Simd, StreamingKernelsMatchPlainCopies)
+{
+    for(SimdLevel l : available_levels())
+    {
+        LevelGuard guard;
+        ASSERT_TRUE(set_simd_level(l));
+        const DecodeKernels& k = decode_kernels();
+        for(size_t n : {size_t(0), size_t(1), size_t(7), size_t(16), size_t(17), size_t(100), size_t(1031)})
+            for(size_t offset = 0; offset < 16; offset++)
+            {
+                std::vector<uint32_t> src(n), dst(n + offset + 1, 0xdeadbeef);
+                for(size_t i = 0; i < n; i++)
+                    src[i] = uint32_t(i * 2654435761u);
+                k.stream_copy32(dst.data() + offset, src.data(), n);
+                std::vector<uint32_t> f32(n + offset + 1, 0xdeadbeef);
+                k.stream_fill32(f32.data() + offset, 0x12345678u, n);
+                std::vector<double> f64(n + offset + 1, -1.0);
+                k.stream_fill64(f64.data() + offset, 3.25, n);
+                k.stream_fence();
+                for(size_t i = 0; i < offset; i++)
+                {
+                    ASSERT_EQ(dst[i], 0xdeadbeefu);
+                    ASSERT_EQ(f32[i], 0xdeadbeefu);
+                    ASSERT_EQ(f64[i], -1.0);
+                }
+                for(size_t i = 0; i < n; i++)
+                {
+                    ASSERT_EQ(dst[offset + i], src[i]) << simd_level_name(l) << " n=" << n << " offset=" << offset;
+                    ASSERT_EQ(f32[offset + i], 0x12345678u);
+                    ASSERT_EQ(f64[offset + i], 3.25);
+                }
+                ASSERT_EQ(dst[offset + n], 0xdeadbeefu) << "wrote past the end";
+                ASSERT_EQ(f32[offset + n], 0xdeadbeefu) << "wrote past the end";
+                ASSERT_EQ(f64[offset + n], -1.0) << "wrote past the end";
+            }
     }
 }

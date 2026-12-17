@@ -116,9 +116,15 @@ void correct_plain(uint32_t* OPENTIMS_SIMD_RESTRICT v, std::size_t n, double c)
 namespace stdx = std::experimental;
 using VU = stdx::native_simd<uint32_t>;
 constexpr std::size_t W = VU::size();
-using FU = stdx::fixed_size_simd<uint32_t, W>;
-using FI = stdx::fixed_size_simd<int32_t, W>;
-using FD = stdx::fixed_size_simd<double, W>;
+// The correction runs at the native width of doubles (half as many lanes as
+// for words), with the integer types rebound to that lane count. Not
+// fixed_size_simd<double, W>: libstdc++ keeps fixed_size masks as bitsets in
+// general registers, and every where() then went through them (measured: the
+// kernel 2.5x slower than scalar code on Piledriver).
+using VD = stdx::native_simd<double>;
+constexpr std::size_t WD = VD::size();
+using VDU = stdx::rebind_simd_t<uint32_t, VD>;
+using VDI = stdx::rebind_simd_t<int32_t, VD>;
 
 void unshuffle(uint32_t* out, const char* c0, const char* c1, const char* c2, const char* c3, std::size_t n)
 {
@@ -143,26 +149,26 @@ void unshuffle(uint32_t* out, const char* c0, const char* c1, const char* c2, co
 void correct(uint32_t* v, std::size_t n, double c)
 {
     std::size_t i = 0;
-    for(; i + W <= n; i += W)
+    for(; i + WD <= n; i += WD)
     {
-        const FU u(v + i, stdx::element_aligned);
+        const VDU u(v + i, stdx::element_aligned);
 #if OPENTIMS_SIMD_X86 && !defined(__AVX512F__)
-        FD x = stdx::static_simd_cast<FD>(stdx::static_simd_cast<FI>(u ^ 0x80000000u)) + two31;
+        VD x = stdx::static_simd_cast<VD>(stdx::static_simd_cast<VDI>(u ^ 0x80000000u)) + two31;
 #else
-        FD x = stdx::static_simd_cast<FD>(u);
+        VD x = stdx::static_simd_cast<VD>(u);
 #endif
         x = x * c + 0.5;
         stdx::where(!(x > 0.0), x) = 0.0;  // also 0 for a NaN
         stdx::where(!(x < uint32_max), x) = uint32_max;
 #if OPENTIMS_SIMD_X86 && !defined(__AVX512F__)
         // big is 0 or 2^31; the int32 conversions are exact.
-        FD big(0.0);
+        VD big(0.0);
         stdx::where(x >= two31, big) = two31;
-        const FU lo = stdx::static_simd_cast<FU>(stdx::static_simd_cast<FI>(x - big));
-        const FU hi = stdx::static_simd_cast<FU>(stdx::static_simd_cast<FI>(big * (1.0 / two31))) << 31;
+        const VDU lo = stdx::static_simd_cast<VDU>(stdx::static_simd_cast<VDI>(x - big));
+        const VDU hi = stdx::static_simd_cast<VDU>(stdx::static_simd_cast<VDI>(big * (1.0 / two31))) << 31;
         (lo | hi).copy_to(v + i, stdx::element_aligned);
 #else
-        stdx::static_simd_cast<FU>(x).copy_to(v + i, stdx::element_aligned);
+        stdx::static_simd_cast<VDU>(x).copy_to(v + i, stdx::element_aligned);
 #endif
     }
     correct_plain(v + i, n - i, c);

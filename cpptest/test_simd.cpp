@@ -1,0 +1,225 @@
+/*
+ *   OpenTIMS: a fully open-source library for opening Bruker's TimsTOF data files.
+ *   Copyright (C) 2020-2026 Michał Startek and Mateusz Łącki
+ *
+ *   Licensed under the MIT License. See LICENCE file in the project root for details.
+ */
+
+// The decoder's SIMD kernels, at every level this build and CPU can run: each
+// must give exactly what the scalar definition gives, and extraction must not
+// depend on the level.
+
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <iostream>
+#include <limits>
+#include <random>
+#include <string>
+#include <vector>
+
+#include <gtest/gtest.h>
+
+#include "opentims.h"
+#include "simd_kernels.h"
+#include "dataset_builder.h"
+
+using namespace ottest;
+using namespace opentims_simd;
+
+namespace {
+
+std::vector<SimdLevel> available_levels()
+{
+    std::vector<SimdLevel> levels;
+    for(int l = SIMD_LEVEL_BASELINE; l < SIMD_LEVEL_COUNT; l++)
+        if(simd_level_available(static_cast<SimdLevel>(l)))
+            levels.push_back(static_cast<SimdLevel>(l));
+    return levels;
+}
+
+// Puts the selection back as it was.
+struct LevelGuard
+{
+    SimdLevel saved = current_simd_level();
+    ~LevelGuard() { set_simd_level(saved); }
+};
+
+uint32_t reference_correct(uint32_t v, double c)
+{
+    // volatile: no fused multiply-add, whatever flags this file is built with.
+    volatile double product = static_cast<double>(v) * c;
+    double x = product + 0.5;
+    if(!(x > 0.0)) x = 0.0;
+    if(!(x < 4294967295.0)) x = 4294967295.0;
+    return static_cast<uint32_t>(x);
+}
+
+const size_t kLengths[] = {0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 70, 1000, 2048, 4097};
+
+} // anonymous namespace
+
+TEST(Simd, BaselineAlwaysAvailable)
+{
+    EXPECT_TRUE(simd_level_available(SIMD_LEVEL_BASELINE));
+    EXPECT_TRUE(simd_level_available(current_simd_level()));
+    EXPECT_FALSE(set_simd_level(SIMD_LEVEL_COUNT));
+    EXPECT_EQ(simd_level_from_name("v3"), SIMD_LEVEL_V3);
+    EXPECT_EQ(simd_level_from_name("avx9"), SIMD_LEVEL_COUNT);
+    for(SimdLevel l : available_levels())
+    {
+        LevelGuard guard;
+        ASSERT_TRUE(set_simd_level(l));
+        EXPECT_EQ(current_simd_level(), l);
+        EXPECT_GT(decode_kernels().lanes, 0u);
+        std::cout << "[ level    ] " << simd_level_name(l) << ": " << decode_kernels().name
+                  << ", " << decode_kernels().lanes << " lanes" << std::endl;
+    }
+}
+
+TEST(Simd, UnshuffleMatchesDefinition)
+{
+    std::mt19937 rng(12345);
+    for(SimdLevel l : available_levels())
+    {
+        LevelGuard guard;
+        ASSERT_TRUE(set_simd_level(l));
+        const DecodeKernels& k = decode_kernels();
+        for(size_t n : kLengths)
+            for(size_t offset = 0; offset < 4; offset++)   // unaligned starts
+            {
+                std::vector<char> planes(4 * (n + offset));
+                for(char& c : planes)
+                    c = static_cast<char>(rng());
+                const char* b[4];
+                for(int p = 0; p < 4; p++)
+                    b[p] = planes.data() + p * (n + offset) + offset;
+                std::vector<uint32_t> out(n + offset + 1, 0xdeadbeef);
+                k.unshuffle(out.data() + offset, b[0], b[1], b[2], b[3], n);
+                for(size_t i = 0; i < n; i++)
+                {
+                    uint32_t expected = 0;
+                    for(int p = 0; p < 4; p++)
+                        expected |= uint32_t(static_cast<unsigned char>(b[p][i])) << (8 * p);
+                    ASSERT_EQ(out[offset + i], expected) << simd_level_name(l) << " n=" << n << " i=" << i;
+                }
+                ASSERT_EQ(out[offset + n], 0xdeadbeefu) << "wrote past the end";
+                for(size_t i = 0; i < offset; i++)
+                    ASSERT_EQ(out[i], 0xdeadbeefu) << "wrote before the start";
+            }
+    }
+}
+
+TEST(Simd, CorrectionMatchesDefinition)
+{
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const double inf = std::numeric_limits<double>::infinity();
+    const double factors[] = {1.0, 100.0 / 100.008, 100.0 / 99.9, 0.5, 2.0, 1e-3, 3.7, 1e10,
+                              0.0, -1.0, -0.0, nan, inf, -inf, 4294967295.0, 1.0 / 4294967295.0};
+    const uint32_t edges[] = {0u, 1u, 2u, 3u, 0x7fffffffu, 0x80000000u, 0x80000001u, 0xfffffffeu, 0xffffffffu};
+    std::mt19937 rng(54321);
+    for(SimdLevel l : available_levels())
+    {
+        LevelGuard guard;
+        ASSERT_TRUE(set_simd_level(l));
+        const DecodeKernels& k = decode_kernels();
+        for(double c : factors)
+            for(size_t n : kLengths)
+            {
+                std::vector<uint32_t> v(n + 1);
+                for(size_t i = 0; i < n; i++)
+                    v[i] = (i % 3 == 0) ? edges[(i / 3) % std::size(edges)] : static_cast<uint32_t>(rng() >> (rng() % 32));
+                v[n] = 0xdeadbeef;
+                const std::vector<uint32_t> in = v;
+                k.correct_intensities(v.data(), n, c);
+                for(size_t i = 0; i < n; i++)
+                    ASSERT_EQ(v[i], reference_correct(in[i], c))
+                        << simd_level_name(l) << " c=" << c << " v=" << in[i] << " n=" << n << " i=" << i;
+                ASSERT_EQ(v[n], 0xdeadbeefu) << "wrote past the end";
+            }
+    }
+}
+
+namespace {
+
+// Scans of every size around the decoder's 2048-word (1024-peak) chunks.
+DatasetSpec chunky_dataset()
+{
+    DatasetSpec spec;
+    std::mt19937 rng(777);
+    const size_t scan_sizes[] = {0, 1, 3, 0, 1023, 1, 1024, 1025, 0, 2047, 2, 5000, 0, 0, 17, 1024, 1, 0};
+    for(uint32_t f = 1; f <= 3; f++)
+    {
+        FrameSpec frame;
+        frame.id = f;
+        frame.time = f;
+        frame.accumulation_time = f == 1 ? 100.0 : (f == 2 ? 100.008 : 37.3);
+        for(size_t sz : scan_sizes)
+        {
+            std::vector<Peak> scan;
+            uint32_t tof = rng() % 100;
+            for(size_t i = 0; i < sz; i++)
+            {
+                tof += 1 + rng() % 300;
+                scan.push_back({tof, static_cast<uint32_t>(1 + rng() % 100000)});
+            }
+            frame.scans.push_back(scan);
+        }
+        if(f == 3)
+            frame.scans.resize(frame.scans.size() - 1);   // a frame ending in a non-empty scan
+        spec.frames.push_back(frame);
+    }
+    return spec;
+}
+
+Columns extract(TimsDataHandle& h, const std::vector<uint32_t>& ids)
+{
+    Columns c;
+    c.resize(h.no_peaks_in_frames(ids));
+    h.extract_frames(ids, c.frame.data(), c.scan.data(), c.tof.data(), c.intensity.data(),
+                     nullptr, nullptr, nullptr);
+    return c;
+}
+
+} // anonymous namespace
+
+TEST(Simd, ExtractionSameAtEveryLevel)
+{
+    const DatasetSpec spec = chunky_dataset();
+    TempDir dir;
+    write_dataset(spec, dir / "chunky.d");
+    TimsDataHandle h((dir / "chunky.d").string());
+    std::vector<uint32_t> ids = {1, 2, 3};
+
+    Columns expected;
+    for(const FrameSpec& f : spec.frames)
+        for(uint32_t s = 0; s < f.num_scans(); s++)
+            for(const Peak& p : f.scans[s])
+            {
+                expected.frame.push_back(f.id);
+                expected.scan.push_back(s);
+                expected.tof.push_back(p.tof);
+                expected.intensity.push_back(corrected_intensity(p.intensity, f.accumulation_time));
+            }
+
+    TimsDataHandle golden(OPENTIMS_TEST_D);
+    std::vector<uint32_t> golden_ids = {1, 2};
+    LevelGuard guard;
+    ASSERT_TRUE(set_simd_level(SIMD_LEVEL_BASELINE));
+    const Columns golden_baseline = extract(golden, golden_ids);
+
+    for(SimdLevel l : available_levels())
+    {
+        ASSERT_TRUE(set_simd_level(l));
+        const Columns c = extract(h, ids);
+        EXPECT_EQ(c.frame, expected.frame) << simd_level_name(l);
+        EXPECT_EQ(c.scan, expected.scan) << simd_level_name(l);
+        EXPECT_EQ(c.tof, expected.tof) << simd_level_name(l);
+        EXPECT_EQ(c.intensity, expected.intensity) << simd_level_name(l);
+
+        const Columns g = extract(golden, golden_ids);
+        EXPECT_EQ(g.tof, golden_baseline.tof) << simd_level_name(l);
+        EXPECT_EQ(g.intensity, golden_baseline.intensity) << simd_level_name(l);
+        EXPECT_EQ(g.scan, golden_baseline.scan) << simd_level_name(l);
+    }
+}

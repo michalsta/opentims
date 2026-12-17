@@ -1,0 +1,93 @@
+/*
+ *   OpenTIMS: a fully open-source library for opening Bruker's TimsTOF data files.
+ *   Copyright (C) 2020-2026 Michał Startek and Mateusz Łącki
+ *
+ *   Licensed under the MIT License. See LICENCE file in the project root for details.
+ */
+
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+
+// ---------------------------------------------------------------------------
+// The frame decoder's vector kernels, and the runtime choice between builds of
+// them for different instruction-set levels.
+//
+// The distributed builds have no -march (an x86-64 wheel targets SSE2), while
+// most machines running them have AVX2 or better. So, in the CMake builds on
+// x86 with GCC or Clang, the kernels are compiled once per level, each in its
+// own translation unit with that level's flags (simd_kernels_<level>.cpp), and
+// the best one the CPU supports is picked at first use (simd_dispatch.cpp).
+//
+// Why separate translation units and not target attributes or target_clones:
+// std::experimental::simd fixes its register width when its templates are
+// instantiated, from the -m flags' predefined macros; a target attribute changes
+// only the encoding. And why the interface below is plain pointers and numbers:
+// a TU built for AVX-512 emits AVX-512 code into its copy of every inline or
+// template function it instantiates, and the linker keeps one copy of each for
+// the whole program. If a level TU shared any inline function with the rest of
+// the library, a CPU without AVX-512 could end up running the AVX-512 copy.
+// So the level TUs include nothing of the library but this header, their
+// kernels are static, and only the tables have external linkage. (IsoSpec and
+// nwgrad do the same, for the same reasons.)
+//
+// Without dispatch (the unity build opentims_all.cpp, the R package, MSVC,
+// non-x86) the kernels are compiled once, into simd_dispatch.cpp, at whatever
+// flags the build uses. Where the standard library has no
+// <experimental/simd> (MSVC, libc++), they are plain loops written for the
+// auto-vectoriser.
+// ---------------------------------------------------------------------------
+
+namespace opentims_simd
+{
+
+//! out[i] = b0[i] | b1[i] << 8 | b2[i] << 16 | b3[i] << 24 for i < n.
+/*! Bruker stores a frame's 32-bit words as four byte planes: all the low bytes,
+    then all the second bytes, and so on. This puts n words back together. */
+typedef void (*unshuffle_fn)(uint32_t* out,
+                             const char* b0, const char* b1, const char* b2, const char* b3,
+                             std::size_t n);
+
+//! v[i] = round(v[i] * correction), limited to [0, UINT32_MAX]; 0 for a NaN.
+/*! Exactly static_cast<uint32_t>(clamp(double(v) * correction + 0.5)), with no
+    fused multiply-add, so every level gives the same bits. */
+typedef void (*correct_fn)(uint32_t* v, std::size_t n, double correction);
+
+struct DecodeKernels {
+    unshuffle_fn unshuffle;
+    correct_fn   correct_intensities;
+    const char*  name;    /*!< "sse2", "avx2", "neon", "scalar", ...: what the kernels are vectorised to. */
+    std::size_t  lanes;   /*!< 32-bit lanes per vector; 0 if this level was not built. */
+};
+
+//! Levels, ordered by capability; the highest usable one is the default.
+enum SimdLevel {
+    SIMD_LEVEL_BASELINE = 0,  /*!< The build's own flags: SSE2 on a plain x86-64 build, NEON on AArch64. */
+    SIMD_LEVEL_V2       = 1,  /*!< x86-64-v2: SSE4.2 and POPCNT (SSE4.1 widens bytes to words in one instruction). */
+    SIMD_LEVEL_V3       = 2,  /*!< x86-64-v3: AVX2 and FMA. */
+    SIMD_LEVEL_V4       = 3,  /*!< x86-64-v4: AVX-512 F, BW, DQ and VL. */
+    SIMD_LEVEL_COUNT    = 4
+};
+
+//! The kernels selected for this machine: resolved on first call.
+const DecodeKernels& decode_kernels();
+
+SimdLevel current_simd_level();
+
+//! Present in this build and runnable on this CPU.
+bool simd_level_available(SimdLevel level);
+
+//! Force a level (tests, benchmarks, a CPU whose wide units are slow). Returns
+//! false and changes nothing if the level is not available. Also settable
+//! through the OPENTIMS_SIMD_LEVEL environment variable ("baseline", "v2",
+//! "v3", "v4"), read when the selection is first resolved.
+bool set_simd_level(SimdLevel level);
+
+//! "baseline", "v2", "v3", "v4"; nullptr for anything else.
+const char* simd_level_name(SimdLevel level);
+
+//! The level of that name, or SIMD_LEVEL_COUNT if there is none.
+SimdLevel simd_level_from_name(const char* name);
+
+}  // namespace opentims_simd

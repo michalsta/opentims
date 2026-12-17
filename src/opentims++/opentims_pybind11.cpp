@@ -31,6 +31,7 @@
 #endif
 #endif
 #include "opentims_all.h"
+#include "simd_kernels.h"
 
 namespace py = pybind11;
 using namespace pybind11::literals;
@@ -850,6 +851,24 @@ PYBIND11_MODULE(opentimspy_cpp, m) {
     m.def("set_num_threads", [](size_t n)
                                 {
                                     ThreadingManager::get_instance().set_num_threads(n);
+                                });
+    m.def("simd_level", []()
+                                {
+                                    const opentims_simd::DecodeKernels& k = opentims_simd::decode_kernels();
+                                    return py::make_tuple(std::string(opentims_simd::simd_level_name(opentims_simd::current_simd_level())),
+                                                          std::string(k.name), k.lanes);
+                                });
+    m.def("simd_levels_available", []()
+                                {
+                                    std::vector<std::string> names;
+                                    for(int l = 0; l < opentims_simd::SIMD_LEVEL_COUNT; l++)
+                                        if(opentims_simd::simd_level_available(static_cast<opentims_simd::SimdLevel>(l)))
+                                            names.emplace_back(opentims_simd::simd_level_name(static_cast<opentims_simd::SimdLevel>(l)));
+                                    return names;
+                                });
+    m.def("set_simd_level", [](const std::string& name)
+                                {
+                                    return opentims_simd::set_simd_level(opentims_simd::simd_level_from_name(name.c_str()));
                                 });
     m.def("setup_sqlite_so", []([[maybe_unused]] const std::string& path)
                                 {

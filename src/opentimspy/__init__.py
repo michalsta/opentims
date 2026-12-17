@@ -124,4 +124,33 @@ def set_num_threads(n):
     opentimspy_cpp.set_num_threads(n)
 
 
+def simd_level():
+    """
+    The SIMD level the frame decoder runs at: a tuple of the level ("baseline",
+    "v2", "v3" or "v4"; the x86-64 levels), what its kernels are vectorised to
+    ("sse2", "sse4", "avx2", "avx512", "neon", or "... (plain loops)" where the
+    C++ standard library has no std::experimental::simd), and how many 32-bit
+    words fit in a vector.
+
+    The best level the CPU supports is chosen at first use. The environment
+    variable OPENTIMS_SIMD_LEVEL, set before that, or set_simd_level() change it.
+    """
+    return opentimspy_cpp.simd_level()
+
+
+def simd_levels_available():
+    """The SIMD levels this build has and this CPU can run, lowest first."""
+    return opentimspy_cpp.simd_levels_available()
+
+
+def set_simd_level(level):
+    """
+    Run the frame decoder at the given SIMD level (see simd_level()). Every
+    level gives the same results; this is for benchmarks and for CPUs whose
+    wide vector units are slow. Returns False, and changes nothing, if the
+    level is not available here.
+    """
+    return opentimspy_cpp.set_simd_level(level)
+
+
 __version__ = importlib.metadata.version("opentimspy")

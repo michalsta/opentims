@@ -41,6 +41,27 @@
 #include "sqlite_helper.h"
 #endif
 
+namespace {
+
+// x limited to [0, UINT32_MAX], and 0 for a NaN (0 * inf).
+// Runs once per peak, so how it compiles matters. On x86, std::fmax and
+// std::fmin are libm calls under GCC (maxsd/minsd treat NaN differently), while
+// these comparisons are single instructions. Elsewhere it is the other way
+// round: AArch64 has fmaxnm/fminnm, and the comparisons block vectorisation.
+inline double clamp_to_uint32_range(double x)
+{
+    // Exact: every uint32 is representable as a double.
+    constexpr double uint32_max = static_cast<double>((std::numeric_limits<uint32_t>::max)());
+#ifdef OPENTIMS_X86
+    x = x > 0.0 ? x : 0.0;
+    return x < uint32_max ? x : uint32_max;
+#else
+    return std::fmin(std::fmax(x, 0.0), uint32_max);
+#endif
+}
+
+} // namespace
+
 TimsFrame::TimsFrame(uint32_t _id,
                      uint32_t _num_scans,
                      uint32_t _num_peaks,
@@ -297,9 +318,9 @@ void TimsFrame::decode(const DecompressedView& data,
 
     // Clamped before conversion: a double out of uint32's range converts with
     // undefined behaviour. Only nonsensical AccumulationTime values (zero,
-    // negative, tiny) get there; fmax also turns NaN (0 * inf) into 0.
+    // negative, tiny) get there.
     for(size_t idx = 0; idx < nnum_peaks; idx++)
-        intensities[idx] = static_cast<uint32_t>(std::fmin(std::fmax(static_cast<double>(intensities[idx]) * intensity_correction + 0.5, 0.0), 4294967295.0));
+        intensities[idx] = static_cast<uint32_t>(clamp_to_uint32_range(static_cast<double>(intensities[idx]) * intensity_correction + 0.5));
 
     if(mzs != nullptr)
         parent_tdh.tof2mz_converter->convert(id, mzs, tofs, nnum_peaks);

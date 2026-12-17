@@ -21,6 +21,18 @@
 
 #include "platform.h"
 #include "simd_kernels.h"
+
+// For the templates that call a visitor per peak: inlined into the caller, the
+// visitor's by-reference captures (counters, sums) stay in registers; called
+// out of line, every store through an output pointer might alias them, and
+// each peak waits on a load and a store of the counter.
+#if defined(_MSC_VER) && !defined(__clang__)
+#define OPENTIMS_FORCE_INLINE __forceinline
+#elif defined(__GNUC__) || defined(__clang__)
+#define OPENTIMS_FORCE_INLINE inline __attribute__((always_inline))
+#else
+#define OPENTIMS_FORCE_INLINE inline
+#endif
 #include "bruker_api.h"
 
 #ifdef OPENTIMS_BUILDING_R
@@ -98,10 +110,31 @@ class TimsFrame
         return static_cast<uint32_t>(x);
     }
 
+    // Where decode_run() has got to in a frame: the next peak, and its scan.
+    struct PeakCursor
+    {
+        uint32_t peak = 0;         // peaks decoded so far
+        uint32_t assigned = 0;     // peaks given to scans [0, scan] so far
+        uint32_t scan = 0;         // the scan of the next peak, once left > 0
+        uint32_t left = 0;         // peaks of that scan still to decode
+        uint32_t accum_tof = 0;    // its TOF sum so far
+        bool started = false;
+    };
+
+    // Decodes the next n peaks of a decompressed frame into scan_ids (may be
+    // null), tofs and intensities (corrected), and advances the cursor. The only
+    // code that knows the decompressed layout:
+    // first num_scans words are scan headers; header s+1 holds twice the number
+    // of peaks in scan s (header 0 and the last scan's count are implicit). Peak
+    // data follows: interleaved TOF deltas and intensities, 2 words per peak.
+    // Each word is stored as four byte planes (data.bytes0..3).
+    void decode_run(const DecompressedView& data, PeakCursor& cursor,
+                    uint32_t* scan_ids, uint32_t* tofs, uint32_t* intensities, uint32_t n) const;
+
     // Calls visit(scan_id, tof, corrected_intensity) for every peak of a decompressed
-    // frame, in storage order. The only code that knows the decompressed layout.
+    // frame, in storage order.
     template<typename Visitor>
-    void walk(const DecompressedView& data, Visitor&& visit) const;
+    OPENTIMS_FORCE_INLINE void walk(const DecompressedView& data, Visitor&& visit) const;
 
     [[noreturn]] void throw_corrupted(const char* what) const;
 
@@ -270,7 +303,7 @@ public:
      *                              is created for the call.
      */
     template<typename Visitor>
-    void for_each_peak(Visitor&& visit,
+    OPENTIMS_FORCE_INLINE void for_each_peak(Visitor&& visit,
                        char* decompression_buffer = nullptr,
                        ZSTD_DCtx* decomp_ctx = nullptr) const;
 
@@ -283,83 +316,25 @@ public:
 };
 
 template<typename Visitor>
-void TimsFrame::walk(const DecompressedView& data, Visitor&& visit) const
+OPENTIMS_FORCE_INLINE void TimsFrame::walk(const DecompressedView& data, Visitor&& visit) const
 {
-    // The decompressed buffer layout: first num_scans uint32s are scan headers;
-    // header s+1 holds twice the number of peaks in scan s (header 0 and the last
-    // scan's count are implicit). Peak data follows: interleaved TOF deltas and
-    // intensities, 2 words per peak. Each word is stored as four byte planes
-    // (data.bytes0..3).
-    //
-    // Both go through chunks that stay in L1. A chunk of peaks is un-shuffled
-    // into separate delta and intensity arrays and its intensities corrected,
-    // by the vector kernels (simd_kernels.h); then the scalar loop below runs
-    // the TOF sums, which are sequential, and visits the peaks.
-    const opentims_simd::DecodeKernels& bytes = opentims_simd::baseline_kernels();
-    const opentims_simd::DecodeKernels& kernels = opentims_simd::decode_kernels();
-    const uint32_t nnum_peaks = num_peaks;
-    const uint32_t num_scans_m1 = num_scans - 1;
-    const double correction = intensity_correction;
-
+    // In chunks that stay in L1: decode_run() un-shuffles and corrects with the
+    // vector kernels (simd_kernels.h) and runs the TOF sums; this loop only visits.
     constexpr uint32_t chunk_size = 1024;
-    uint32_t headers[chunk_size];
-    uint32_t headers_from = 0, headers_to = 0;  // headers[0..) holds header words [headers_from, headers_to)
-    uint32_t deltas[chunk_size], intensities[chunk_size];
-    uint32_t chunk_from = 0, chunk_to = 0;      // peaks [chunk_from, chunk_to) are in deltas/intensities
-
-    auto header = [&](uint32_t idx) -> uint32_t
+    uint32_t scans[chunk_size], tofs[chunk_size], intensities[chunk_size];
+    PeakCursor cursor;
+    const uint32_t nnum_peaks = num_peaks;
+    while(cursor.peak < nnum_peaks)
     {
-        if(idx >= headers_to)
-        {
-            headers_from = idx;
-            headers_to = idx + std::min(chunk_size, num_scans - idx);
-            bytes.unshuffle(headers, data.bytes0 + idx, data.bytes1 + idx, data.bytes2 + idx, data.bytes3 + idx,
-                            headers_to - headers_from);
-        }
-        return headers[idx - headers_from];
-    };
-
-    uint32_t peak = 0;
-    for(uint32_t scan_idx = 0; scan_idx < num_scans; scan_idx++)
-    {
-        uint32_t no_peaks;
-        if(scan_idx < num_scans_m1)
-        {
-            no_peaks = header(scan_idx + 1) / 2;
-            if(no_peaks > nnum_peaks - peak)
-                throw_corrupted("scan headers hold more peaks than NumPeaks");
-        }
-        else
-            no_peaks = nnum_peaks - peak;   // the last scan takes the rest
-
-        // Starts at UINT32_MAX so that the first delta addition wraps around
-        // correctly: the format stores 1-indexed deltas, so delta=1 means TOF index 0.
-        uint32_t accum_tofs = static_cast<uint32_t>(-1);
-        const uint32_t scan_end = peak + no_peaks;
-        while(peak < scan_end)
-        {
-            if(peak == chunk_to)
-            {
-                chunk_from = peak;
-                chunk_to = peak + std::min(chunk_size, nnum_peaks - peak);
-                const size_t word = num_scans + 2 * size_t(peak);
-                bytes.unshuffle_pairs(deltas, intensities,
-                                      data.bytes0 + word, data.bytes1 + word, data.bytes2 + word, data.bytes3 + word,
-                                      chunk_to - chunk_from);
-                kernels.correct_intensities(intensities, chunk_to - chunk_from, correction);
-            }
-            const uint32_t stop = std::min(scan_end, chunk_to);
-            for(; peak < stop; peak++)
-            {
-                accum_tofs += deltas[peak - chunk_from];
-                visit(scan_idx, accum_tofs, intensities[peak - chunk_from]);
-            }
-        }
+        const uint32_t n = std::min(chunk_size, nnum_peaks - cursor.peak);
+        decode_run(data, cursor, scans, tofs, intensities, n);
+        for(uint32_t i = 0; i < n; i++)
+            visit(scans[i], tofs[i], intensities[i]);
     }
 }
 
 template<typename Visitor>
-void TimsFrame::for_each_peak(Visitor&& visit, char* decompression_buffer, ZSTD_DCtx* decomp_ctx) const
+OPENTIMS_FORCE_INLINE void TimsFrame::for_each_peak(Visitor&& visit, char* decompression_buffer, ZSTD_DCtx* decomp_ctx) const
 {
     if(num_peaks == 0)
         return;

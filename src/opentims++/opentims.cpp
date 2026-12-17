@@ -215,6 +215,71 @@ void TimsFrame::save_to_buffs(uint32_t* frame_ids,
            frame_ids, scan_ids, tofs, intensities, mzs, inv_ion_mobilities, retention_times);
 }
 
+void TimsFrame::decode_run(const DecompressedView& data, PeakCursor& cursor,
+                           uint32_t* scan_ids, uint32_t* tofs, uint32_t* intensities, uint32_t n) const
+{
+    // The un-shuffling comes from the baseline build at every level: the byte
+    // interleave measured fastest with 128-bit unpacks (see baseline_kernels()).
+    const opentims_simd::DecodeKernels& bytes = opentims_simd::baseline_kernels();
+    const opentims_simd::DecodeKernels& kernels = opentims_simd::decode_kernels();
+
+    const size_t word = num_scans + 2 * size_t(cursor.peak);
+    bytes.unshuffle_pairs(tofs, intensities,
+                          data.bytes0 + word, data.bytes1 + word, data.bytes2 + word, data.bytes3 + word, n);
+    kernels.correct_intensities(intensities, n, intensity_correction);
+
+    // Moves the cursor to the next scan, reading its peak count from the headers.
+    auto next_scan = [&]
+    {
+        if(cursor.started)
+            cursor.scan++;
+        cursor.started = true;
+        if(cursor.scan >= num_scans)
+            throw_corrupted("has peaks, but no scans");
+        uint32_t no_peaks;
+        if(cursor.scan + 1 < num_scans)
+        {
+            no_peaks = data[cursor.scan + 1] / 2;
+            if(no_peaks > num_peaks - cursor.assigned)
+                throw_corrupted("scan headers hold more peaks than NumPeaks");
+        }
+        else
+            no_peaks = num_peaks - cursor.assigned;   // the last scan takes the rest
+        cursor.assigned += no_peaks;
+        cursor.left = no_peaks;
+        // Starts at UINT32_MAX so that the first delta addition wraps around
+        // correctly: the format stores 1-indexed deltas, so delta=1 means TOF index 0.
+        cursor.accum_tof = static_cast<uint32_t>(-1);
+    };
+
+    uint32_t i = 0;
+    while(i < n)
+    {
+        while(cursor.left == 0)
+            next_scan();
+        const uint32_t k = std::min(cursor.left, n - i);
+        uint32_t accum = cursor.accum_tof;
+        uint32_t* t = tofs + i;
+        for(uint32_t j = 0; j < k; j++)
+        {
+            accum += t[j];
+            t[j] = accum;
+        }
+        if(scan_ids != nullptr)
+            std::fill_n(scan_ids + i, k, cursor.scan);
+        cursor.accum_tof = accum;
+        cursor.left -= k;
+        i += k;
+    }
+    cursor.peak += n;
+
+    // After the last peak, check the remaining scans' headers too: each must
+    // claim no more peaks than are left (none).
+    if(cursor.peak == num_peaks)
+        while(cursor.scan + 1 < num_scans)
+            next_scan();
+}
+
 void TimsFrame::decode(const DecompressedView& data,
                        uint32_t* frame_ids,
                        uint32_t* scan_ids,
@@ -246,22 +311,16 @@ void TimsFrame::decode(const DecompressedView& data,
 
     const uint32_t nnum_peaks = num_peaks;
 
-    uint32_t peak = 0;
-    if(scan_ids != nullptr)
-        walk(data, [&](uint32_t scan, uint32_t tof, uint32_t intensity)
-        {
-            scan_ids[peak] = scan;
-            tofs[peak] = tof;
-            intensities[peak] = intensity;
-            peak++;
-        });
-    else
-        walk(data, [&](uint32_t, uint32_t tof, uint32_t intensity)
-        {
-            tofs[peak] = tof;
-            intensities[peak] = intensity;
-            peak++;
-        });
+    // Straight into the output arrays, in chunks that stay in L1 between
+    // un-shuffling, correction and the TOF sums.
+    constexpr uint32_t chunk_size = 2048;
+    PeakCursor cursor;
+    while(cursor.peak < nnum_peaks)
+    {
+        const uint32_t at = cursor.peak;
+        const uint32_t n = std::min(chunk_size, nnum_peaks - at);
+        decode_run(data, cursor, scan_ids == nullptr ? nullptr : scan_ids + at, tofs + at, intensities + at, n);
+    }
 
     if(mzs != nullptr)
         parent_tdh.tof2mz_converter->convert(id, mzs, tofs, nnum_peaks);

@@ -6,6 +6,7 @@
  */
 
 #include "tof2mz_converter.h"
+#include "simd_kernels.h"
 #include "parse_number.h"
 
 #ifndef OPENTIMS_BUILDING_R
@@ -207,11 +208,9 @@ void OpenSourceTof2MzConverter::convert(uint32_t, double* mzs, const double* tof
 
 void OpenSourceTof2MzConverter::convert(uint32_t, double* mzs, const uint32_t* tofs, uint32_t size)
 {
-    for (uint32_t i = 0; i < size; ++i)
-    {
-        double val = intercept_ + slope_ * static_cast<double>(tofs[i]);
-        mzs[i] = val * val;
-    }
+    // (intercept + slope * tof)^2 in the level's vector kernel, never fused, so
+    // the same bits on every CPU and platform.
+    opentims_simd::decode_kernels().tof_to_mz(mzs, tofs, size, intercept_, slope_);
 }
 
 void OpenSourceTof2MzConverter::inverse_convert(uint32_t, uint32_t* tofs, const double* mzs, uint32_t size)

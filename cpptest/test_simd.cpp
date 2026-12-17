@@ -178,6 +178,101 @@ TEST(Simd, CorrectionMatchesDefinition)
     }
 }
 
+TEST(Simd, CorrectionDecidesClampingFromTheValues)
+{
+    // Factors above 1 with real-sized values: the clamps cannot act, so the
+    // levels that look at the largest value take the vector path. With one
+    // value near UINT32_MAX in the batch they must clamp.
+    const double factors[] = {2.0, 3.7, 100.0 / 99.9, 1000.0, 1.0 + 1e-12, 4294967295.0 / 1e6};
+    std::mt19937 rng(97531);
+    for(SimdLevel l : available_levels())
+    {
+        LevelGuard guard;
+        ASSERT_TRUE(set_simd_level(l));
+        const DecodeKernels& k = decode_kernels();
+        for(double c : factors)
+            for(size_t n : kLengths)
+                for(int big : {0, 1})
+                {
+                    std::vector<uint32_t> v(n + 1);
+                    for(size_t i = 0; i < n; i++)
+                        v[i] = 1 + rng() % 1000000;
+                    if(big && n > 0)
+                        v[rng() % n] = 0xffffffffu - (rng() % 3);
+                    v[n] = 0xdeadbeef;
+                    const std::vector<uint32_t> in = v;
+                    k.correct_intensities(v.data(), n, c);
+                    for(size_t i = 0; i < n; i++)
+                        ASSERT_EQ(v[i], reference_correct(in[i], c))
+                            << simd_level_name(l) << " c=" << c << " v=" << in[i] << " n=" << n << " i=" << i;
+                    ASSERT_EQ(v[n], 0xdeadbeefu) << "wrote past the end";
+                }
+    }
+}
+
+TEST(Simd, TofToMzMatchesDefinition)
+{
+    std::mt19937 rng(8642);
+    const double params[][2] = {{9.123456789, 1.234567e-4}, {0.0, 1.0}, {-3.5, 2.5e-5}, {1e3, -1e-3}};
+    for(SimdLevel l : available_levels())
+    {
+        LevelGuard guard;
+        ASSERT_TRUE(set_simd_level(l));
+        const DecodeKernels& k = decode_kernels();
+        for(const auto& p : params)
+            for(size_t n : kLengths)
+                for(size_t offset = 0; offset < 3; offset++)
+                {
+                    std::vector<uint32_t> t(n + offset);
+                    for(size_t i = 0; i < t.size(); i++)
+                        t[i] = (i % 7 == 0) ? (i % 2 ? 0xffffffffu : 0u) : static_cast<uint32_t>(rng() >> (rng() % 32));
+                    std::vector<double> mz(n + offset + 1, -1.0);
+                    k.tof_to_mz(mz.data() + offset, t.data() + offset, n, p[0], p[1]);
+                    for(size_t i = 0; i < n; i++)
+                    {
+                        volatile double product = p[1] * static_cast<double>(t[offset + i]);
+                        const double x = p[0] + product;
+                        const double expected = x * x;
+                        ASSERT_EQ(std::memcmp(&mz[offset + i], &expected, sizeof(double)), 0)
+                            << simd_level_name(l) << " tof=" << t[offset + i] << " n=" << n << " i=" << i
+                            << " got " << mz[offset + i] << " expected " << expected;
+                    }
+                    ASSERT_EQ(mz[offset + n], -1.0) << "wrote past the end";
+                    for(size_t i = 0; i < offset; i++)
+                        ASSERT_EQ(mz[i], -1.0) << "wrote before the start";
+                }
+    }
+}
+
+TEST(Simd, PrefixSumMatchesDefinition)
+{
+    std::mt19937 rng(1357);
+    for(SimdLevel l : available_levels())
+    {
+        LevelGuard guard;
+        ASSERT_TRUE(set_simd_level(l));
+        const DecodeKernels& k = decode_kernels();
+        for(size_t n : kLengths)
+            for(uint32_t start : {0u, 7u, 0xffffffffu, 0x80000000u})
+                for(size_t offset = 0; offset < 3; offset++)
+                {
+                    std::vector<uint32_t> v(n + offset + 1, 0xdeadbeef);
+                    for(size_t i = 0; i < n; i++)
+                        v[offset + i] = (i % 5 == 0) ? 0xfffffff0u + uint32_t(rng() % 16) : uint32_t(rng() % 1000);
+                    std::vector<uint32_t> expected(v);
+                    uint32_t acc = start;
+                    for(size_t i = 0; i < n; i++)
+                    {
+                        acc += expected[offset + i];
+                        expected[offset + i] = acc;
+                    }
+                    const uint32_t last = k.prefix_sum(v.data() + offset, n, start);
+                    ASSERT_EQ(last, acc) << simd_level_name(l) << " n=" << n << " start=" << start;
+                    ASSERT_EQ(v, expected) << simd_level_name(l) << " n=" << n << " start=" << start;
+                }
+    }
+}
+
 namespace {
 
 // Scans of every size around the decoder's 2048-word (1024-peak) chunks.

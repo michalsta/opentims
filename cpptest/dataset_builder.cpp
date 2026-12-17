@@ -266,7 +266,10 @@ double expected_mz(uint32_t tof)
 {
     const double intercept = std::sqrt(kMzMin);
     const double slope = (std::sqrt(kMzMax) - std::sqrt(kMzMin)) / static_cast<double>(kTofMax);
-    const double v = intercept + slope * static_cast<double>(tof);
+    // volatile: no fused multiply-add (as the library's m/z kernels), whatever
+    // flags this file is built with.
+    volatile double product = slope * static_cast<double>(tof);
+    const double v = intercept + product;
     return v * v;
 }
 

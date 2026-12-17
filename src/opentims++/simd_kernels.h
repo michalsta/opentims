@@ -21,9 +21,8 @@
 // the best one the CPU supports is picked at first use (simd_dispatch.cpp).
 //
 // Why separate translation units and not target attributes or target_clones:
-// std::experimental::simd fixes its register width when its templates are
-// instantiated, from the -m flags' predefined macros; a target attribute changes
-// only the encoding. And why the interface below is plain pointers and numbers:
+// the kernels pick their code by the -m flags' predefined macros (__AVX2__ and
+// the like), which a target attribute does not set. And why the interface below is plain pointers and numbers:
 // a TU built for AVX-512 emits AVX-512 code into its copy of every inline or
 // template function it instantiates, and the linker keeps one copy of each for
 // the whole program. If a level TU shared any inline function with the rest of
@@ -34,9 +33,9 @@
 //
 // Without dispatch (the unity build opentims_all.cpp, the R package, MSVC,
 // non-x86) the kernels are compiled once, into simd_dispatch.cpp, at whatever
-// flags the build uses. Where the standard library has no
-// <experimental/simd> (MSVC, libc++), they are plain loops written for the
-// auto-vectoriser.
+// flags the build uses. They are intrinsics on x86 and AArch64 (see
+// simd_kernels_impl.h), so they do not depend on what a compiler's
+// auto-vectoriser makes of a loop; plain loops elsewhere.
 // ---------------------------------------------------------------------------
 
 namespace opentims_simd
@@ -61,6 +60,14 @@ typedef void (*unshuffle_pairs_fn)(uint32_t* deltas, uint32_t* intensities,
     TimsFrame::correct_intensity. */
 typedef void (*correct_fn)(uint32_t* v, std::size_t n, double correction);
 
+//! mz[i] = (intercept + slope * tofs[i])^2, the open-source TOF to m/z
+//! conversion: multiply and add not fused, so the same bits at every level.
+typedef void (*tof_to_mz_fn)(double* mz, const uint32_t* tofs, std::size_t n, double intercept, double slope);
+
+//! v[i] = start + v[0] + ... + v[i] for i < n, modulo 2^32 (TOFs from their
+//! deltas). Returns the last sum (start if n is 0).
+typedef uint32_t (*prefix_sum_fn)(uint32_t* v, std::size_t n, uint32_t start);
+
 //! dst[i] = src[i] for i < n, words of 4 bytes, by stores that bypass the
 //! caches where the target has them (x86's non-temporal stores; elsewhere a
 //! plain copy). For outputs far larger than the caches: an ordinary store first
@@ -76,11 +83,13 @@ struct DecodeKernels {
     unshuffle_fn       unshuffle;
     unshuffle_pairs_fn unshuffle_pairs;
     correct_fn         correct_intensities;
+    tof_to_mz_fn       tof_to_mz;
+    prefix_sum_fn      prefix_sum;
     stream_copy_fn     stream_copy32;
     stream_fill32_fn   stream_fill32;
     stream_fill64_fn   stream_fill64;
     stream_fence_fn    stream_fence;
-    const char*        name;    /*!< "sse2", "avx2", "neon", "... (plain loops)": what the correction is vectorised to. */
+    const char*        name;    /*!< "sse2", "sse4", "avx2", "avx512", "neon", "simd" or "plain loops": what the kernels are written for. */
     std::size_t        lanes;   /*!< 32-bit lanes per vector register; 0 if this level was not built. */
 };
 
@@ -102,10 +111,7 @@ const DecodeKernels& decode_kernels();
 std::size_t stream_min_bytes();
 void set_stream_min_bytes(std::size_t bytes);
 
-//! The baseline build's kernels, whatever the selected level. The decoder takes
-//! its un-shuffling from here: the byte interleave compiles to 128-bit unpacks,
-//! and measured faster than the wider levels' code on every CPU tried (at 256
-//! bits, unpacks work within 128-bit halves and need fixing up afterwards).
+//! The baseline build's kernels, whatever the selected level (for tests).
 const DecodeKernels& baseline_kernels();
 
 SimdLevel current_simd_level();

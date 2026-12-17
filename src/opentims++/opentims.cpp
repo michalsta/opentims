@@ -222,13 +222,10 @@ void TimsFrame::decode_run(const DecompressedView& data, PeakCursor& cursor,
                            uint32_t* scan_ids, uint32_t* tofs, uint32_t* intensities, uint32_t n,
                            ScanRuns* runs) const
 {
-    // The un-shuffling comes from the baseline build at every level: the byte
-    // interleave measured fastest with 128-bit unpacks (see baseline_kernels()).
-    const opentims_simd::DecodeKernels& bytes = opentims_simd::baseline_kernels();
     const opentims_simd::DecodeKernels& kernels = opentims_simd::decode_kernels();
 
     const size_t word = num_scans + 2 * size_t(cursor.peak);
-    bytes.unshuffle_pairs(tofs, intensities,
+    kernels.unshuffle_pairs(tofs, intensities,
                           data.bytes0 + word, data.bytes1 + word, data.bytes2 + word, data.bytes3 + word, n);
     kernels.correct_intensities(intensities, n, intensity_correction);
 
@@ -270,16 +267,9 @@ void TimsFrame::decode_run(const DecompressedView& data, PeakCursor& cursor,
             runs->lengths[runs->count] = k;
             runs->count++;
         }
-        uint32_t accum = cursor.accum_tof;
-        uint32_t* t = tofs + i;
-        for(uint32_t j = 0; j < k; j++)
-        {
-            accum += t[j];
-            t[j] = accum;
-        }
+        cursor.accum_tof = kernels.prefix_sum(tofs + i, k, cursor.accum_tof);
         if(scan_ids != nullptr)
             std::fill_n(scan_ids + i, k, cursor.scan);
-        cursor.accum_tof = accum;
         cursor.left -= k;
         i += k;
     }

@@ -120,7 +120,7 @@ bool cpu_supports(SimdLevel level)
 bool level_usable(SimdLevel level)
 {
     const DecodeKernels* t = level_table(level);
-    return t != nullptr && t->unshuffle != nullptr && cpu_supports(level);
+    return t != nullptr && t->correct_intensities != nullptr && cpu_supports(level);
 }
 
 SimdLevel best_level()
@@ -182,6 +182,11 @@ const Selection& selection()
 const DecodeKernels& decode_kernels()
 {
     return *selection().kernels;
+}
+
+const DecodeKernels& baseline_kernels()
+{
+    return level_baseline::kernels;
 }
 
 SimdLevel current_simd_level()

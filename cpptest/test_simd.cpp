@@ -110,6 +110,43 @@ TEST(Simd, UnshuffleMatchesDefinition)
     }
 }
 
+TEST(Simd, UnshufflePairsMatchesDefinition)
+{
+    std::mt19937 rng(2468);
+    for(SimdLevel l : available_levels())
+    {
+        LevelGuard guard;
+        ASSERT_TRUE(set_simd_level(l));
+        for(const DecodeKernels* k : {&decode_kernels(), &baseline_kernels()})
+            for(size_t n : kLengths)
+                for(size_t offset = 0; offset < 4; offset++)   // pairs start at any word
+                {
+                    const size_t words = 2 * n + offset;
+                    std::vector<char> planes(4 * words);
+                    for(char& c : planes)
+                        c = static_cast<char>(rng());
+                    const char* b[4];
+                    for(int p = 0; p < 4; p++)
+                        b[p] = planes.data() + p * words + offset;
+                    std::vector<uint32_t> d(n + 1, 0xdeadbeef), v(n + 1, 0xdeadbeef);
+                    k->unshuffle_pairs(d.data(), v.data(), b[0], b[1], b[2], b[3], n);
+                    for(size_t i = 0; i < n; i++)
+                    {
+                        uint32_t ed = 0, ev = 0;
+                        for(int p = 0; p < 4; p++)
+                        {
+                            ed |= uint32_t(static_cast<unsigned char>(b[p][2 * i])) << (8 * p);
+                            ev |= uint32_t(static_cast<unsigned char>(b[p][2 * i + 1])) << (8 * p);
+                        }
+                        ASSERT_EQ(d[i], ed) << simd_level_name(l) << " n=" << n << " i=" << i;
+                        ASSERT_EQ(v[i], ev) << simd_level_name(l) << " n=" << n << " i=" << i;
+                    }
+                    ASSERT_EQ(d[n], 0xdeadbeefu) << "wrote past the end";
+                    ASSERT_EQ(v[n], 0xdeadbeefu) << "wrote past the end";
+                }
+    }
+}
+
 TEST(Simd, CorrectionMatchesDefinition)
 {
     const double nan = std::numeric_limits<double>::quiet_NaN();

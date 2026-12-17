@@ -6,6 +6,7 @@
  */
 
 #pragma once
+#include <algorithm>
 #include <cstdlib>
 #include <cstdint>
 #include <memory>
@@ -19,6 +20,7 @@
 #include <functional>
 
 #include "platform.h"
+#include "simd_kernels.h"
 #include "bruker_api.h"
 
 #ifdef OPENTIMS_BUILDING_R
@@ -286,36 +288,73 @@ void TimsFrame::walk(const DecompressedView& data, Visitor&& visit) const
     // The decompressed buffer layout: first num_scans uint32s are scan headers;
     // header s+1 holds twice the number of peaks in scan s (header 0 and the last
     // scan's count are implicit). Peak data follows: interleaved TOF deltas and
-    // intensities, 2 words per peak.
+    // intensities, 2 words per peak. Each word is stored as four byte planes
+    // (data.bytes0..3).
+    //
+    // Both go through chunks that stay in L1. A chunk of peaks is un-shuffled
+    // into separate delta and intensity arrays and its intensities corrected,
+    // by the vector kernels (simd_kernels.h); then the scalar loop below runs
+    // the TOF sums, which are sequential, and visits the peaks.
+    const opentims_simd::DecodeKernels& bytes = opentims_simd::baseline_kernels();
+    const opentims_simd::DecodeKernels& kernels = opentims_simd::decode_kernels();
     const uint32_t nnum_peaks = num_peaks;
     const uint32_t num_scans_m1 = num_scans - 1;
     const double correction = intensity_correction;
-    uint32_t peaks_processed = 0;
-    size_t read_offset = num_scans;
 
-    for(uint32_t scan_idx = 0; scan_idx < num_scans_m1; scan_idx++)
+    constexpr uint32_t chunk_size = 1024;
+    uint32_t headers[chunk_size];
+    uint32_t headers_from = 0, headers_to = 0;  // headers[0..) holds header words [headers_from, headers_to)
+    uint32_t deltas[chunk_size], intensities[chunk_size];
+    uint32_t chunk_from = 0, chunk_to = 0;      // peaks [chunk_from, chunk_to) are in deltas/intensities
+
+    auto header = [&](uint32_t idx) -> uint32_t
     {
-        const uint32_t no_peaks = data[scan_idx+1] / 2;
-        if(no_peaks > nnum_peaks - peaks_processed)
-            throw_corrupted("scan headers hold more peaks than NumPeaks");
+        if(idx >= headers_to)
+        {
+            headers_from = idx;
+            headers_to = idx + std::min(chunk_size, num_scans - idx);
+            bytes.unshuffle(headers, data.bytes0 + idx, data.bytes1 + idx, data.bytes2 + idx, data.bytes3 + idx,
+                            headers_to - headers_from);
+        }
+        return headers[idx - headers_from];
+    };
+
+    uint32_t peak = 0;
+    for(uint32_t scan_idx = 0; scan_idx < num_scans; scan_idx++)
+    {
+        uint32_t no_peaks;
+        if(scan_idx < num_scans_m1)
+        {
+            no_peaks = header(scan_idx + 1) / 2;
+            if(no_peaks > nnum_peaks - peak)
+                throw_corrupted("scan headers hold more peaks than NumPeaks");
+        }
+        else
+            no_peaks = nnum_peaks - peak;   // the last scan takes the rest
+
         // Starts at UINT32_MAX so that the first delta addition wraps around
         // correctly: the format stores 1-indexed deltas, so delta=1 means TOF index 0.
         uint32_t accum_tofs = static_cast<uint32_t>(-1);
-        for(uint32_t ii = 0; ii < no_peaks; ii++)
+        const uint32_t scan_end = peak + no_peaks;
+        while(peak < scan_end)
         {
-            accum_tofs += data[read_offset];
-            visit(scan_idx, accum_tofs, correct_intensity(data[read_offset+1], correction));
-            read_offset += 2;
+            if(peak == chunk_to)
+            {
+                chunk_from = peak;
+                chunk_to = peak + std::min(chunk_size, nnum_peaks - peak);
+                const size_t word = num_scans + 2 * size_t(peak);
+                bytes.unshuffle_pairs(deltas, intensities,
+                                      data.bytes0 + word, data.bytes1 + word, data.bytes2 + word, data.bytes3 + word,
+                                      chunk_to - chunk_from);
+                kernels.correct_intensities(intensities, chunk_to - chunk_from, correction);
+            }
+            const uint32_t stop = std::min(scan_end, chunk_to);
+            for(; peak < stop; peak++)
+            {
+                accum_tofs += deltas[peak - chunk_from];
+                visit(scan_idx, accum_tofs, intensities[peak - chunk_from]);
+            }
         }
-        peaks_processed += no_peaks;
-    }
-
-    uint32_t accum_tofs = static_cast<uint32_t>(-1); // same convention for the last scan
-    for(; peaks_processed < nnum_peaks; peaks_processed++)
-    {
-        accum_tofs += data[read_offset];
-        visit(num_scans_m1, accum_tofs, correct_intensity(data[read_offset+1], correction));
-        read_offset += 2;
     }
 }
 

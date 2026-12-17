@@ -49,16 +49,24 @@ typedef void (*unshuffle_fn)(uint32_t* out,
                              const char* b0, const char* b1, const char* b2, const char* b3,
                              std::size_t n);
 
+//! The same for n (TOF delta, intensity) word pairs, into two arrays:
+//! deltas[k] is word 2k, intensities[k] word 2k + 1.
+typedef void (*unshuffle_pairs_fn)(uint32_t* deltas, uint32_t* intensities,
+                                   const char* b0, const char* b1, const char* b2, const char* b3,
+                                   std::size_t n);
+
 //! v[i] = round(v[i] * correction), limited to [0, UINT32_MAX]; 0 for a NaN.
 /*! Exactly static_cast<uint32_t>(clamp(double(v) * correction + 0.5)), with no
-    fused multiply-add, so every level gives the same bits. */
+    fused multiply-add, so every level gives the same bits as
+    TimsFrame::correct_intensity. */
 typedef void (*correct_fn)(uint32_t* v, std::size_t n, double correction);
 
 struct DecodeKernels {
-    unshuffle_fn unshuffle;
-    correct_fn   correct_intensities;
-    const char*  name;    /*!< "sse2", "avx2", "neon", "scalar", ...: what the kernels are vectorised to. */
-    std::size_t  lanes;   /*!< 32-bit lanes per vector; 0 if this level was not built. */
+    unshuffle_fn       unshuffle;
+    unshuffle_pairs_fn unshuffle_pairs;
+    correct_fn         correct_intensities;
+    const char*        name;    /*!< "sse2", "avx2", "neon", "... (plain loops)": what the correction is vectorised to. */
+    std::size_t        lanes;   /*!< 32-bit lanes per vector register; 0 if this level was not built. */
 };
 
 //! Levels, ordered by capability; the highest usable one is the default.
@@ -72,6 +80,12 @@ enum SimdLevel {
 
 //! The kernels selected for this machine: resolved on first call.
 const DecodeKernels& decode_kernels();
+
+//! The baseline build's kernels, whatever the selected level. The decoder takes
+//! its un-shuffling from here: the byte interleave compiles to 128-bit unpacks,
+//! and measured faster than the wider levels' code on every CPU tried (at 256
+//! bits, unpacks work within 128-bit halves and need fixing up afterwards).
+const DecodeKernels& baseline_kernels();
 
 SimdLevel current_simd_level();
 

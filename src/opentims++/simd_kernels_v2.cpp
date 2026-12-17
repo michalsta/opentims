@@ -26,7 +26,7 @@ namespace opentims_simd
 namespace level_v2
 {
 extern const DecodeKernels kernels;
-extern const DecodeKernels kernels = { nullptr, nullptr, "v2 (not built)", 0 };
+extern const DecodeKernels kernels = { nullptr, nullptr, nullptr, "v2 (not built)", 0 };
 }  // namespace level_v2
 }  // namespace opentims_simd
 

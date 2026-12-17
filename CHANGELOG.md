@@ -25,20 +25,31 @@ Each release's section becomes the notes of its GitHub release, and
   the same machinery.
 - `TimsDataHandle::sum_intensity_in_tof_ranges` sums intensities, per frame,
   over per-scan TOF ranges (several regions in one pass), both over all peaks
-  and over peaks at or above an intensity threshold.
+  and over peaks at or above an intensity threshold. A region's peaks in a scan
+  are found by binary search, so the cost hardly grows with the number of
+  regions.
 - Reading frames is faster in x86 builds made with GCC: the intensity
   correction no longer calls libm's `fmax` and `fmin` for every peak. The
   values read are unchanged.
-- Frames are decoded in L1-sized chunks with vector kernels: byte-plane
-  un-shuffling written as interleaved stores (which compilers turn into
-  unpack/zip instructions), and the intensity correction without its clamps
-  whenever the frame's factor cannot reach them. On x86 with GCC or Clang the
-  correction is built for x86-64-v2, v3 and v4 as well, with
-  `std::experimental::simd` where the standard library has it, and the best
-  level the CPU supports is picked at run time (`OPENTIMS_SIMD_LEVEL=baseline`,
-  `v2`, `v3` or `v4` forces one). Single-threaded extraction is 2-13% faster
-  (most with AVX2 and AVX-512), threaded 2-7%. Every level gives the same
-  values.
+- Faster extraction. Frames are decoded in L1-sized chunks with vector
+  kernels: byte-plane un-shuffling written as interleaved stores (which
+  compilers turn into unpack/zip instructions), and the intensity correction
+  without its clamps whenever the frame's factor cannot reach them. On x86
+  with GCC or Clang the correction is also built for x86-64-v2, v3 and v4,
+  with `std::experimental::simd` where the standard library has it, and the
+  best level the CPU supports is picked at run time
+  (`OPENTIMS_SIMD_LEVEL=baseline`, `v2`, `v3` or `v4` forces one). With the
+  open-source converters (or Bruker's with lookup tables), m/z is converted
+  while each chunk is still in cache, 1/K0 once per scan rather than per
+  peak, and every column is written once. Every level gives the same values.
+- Large extractions (48 MiB of output or more, `OPENTIMS_STREAM_MIN_BYTES`
+  overrides) into memory written before write their columns with stores
+  that bypass the caches, as on x86 an ordinary store first reads the line
+  it overwrites; not into fresh memory, where that loses, nor on Windows
+  yet. Extracting all columns of a whole dataset is about 2x faster on 6-8
+  threads (Alder Lake, Tiger Lake), 15-25% faster single-threaded.
+- Threaded extraction no longer zeroes a buffer for the largest frame per
+  thread and call.
 
 ### Python
 
@@ -75,6 +86,12 @@ Each release's section becomes the notes of its GitHub release, and
   for numpy's arrays: repeated queries of a few to tens of MiB no longer
   fault in their output memory every time. `opentimspy_cpp.release_kept_memory()`
   returns it to the system.
+
+### R
+
+- Indexing an `OpenTIMS` object (`D[frames]`) converts the frames to doubles
+  on the worker threads, frame by frame: 1.4x faster on one thread, 2-3x on
+  several.
 
 ## 1.2.3 (2026-11-03)
 

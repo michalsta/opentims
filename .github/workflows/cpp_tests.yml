@@ -129,7 +129,10 @@ jobs:
           Write-Host "ASan runtimes on the image:"
           Get-ChildItem -Recurse "$vs\VC\Tools\MSVC" -Filter clang_rt.asan_dynamic-x86_64.dll |
             ForEach-Object { Write-Host "  $($_.FullName)  $($_.VersionInfo.FileVersion)" }
-          $cl = (Select-String -Path build\CMakeCache.txt -Pattern '^CMAKE_CXX_COMPILER:\w+=(.*)$').Matches[0].Groups[1].Value
+          # The Visual Studio generator does not cache the compiler; it records it here.
+          $cl = (Get-ChildItem build\CMakeFiles\*\CMakeCXXCompiler.cmake |
+                 Select-String -Pattern '^set\(CMAKE_CXX_COMPILER "(.*)"\)$').Matches[0].Groups[1].Value
+          if (-not $cl) { throw "Could not find the compiler CMake chose" }
           $dir = Split-Path -Parent $cl
           Write-Host "Compiler: $cl"
           if (-not (Test-Path "$dir\clang_rt.asan_dynamic-x86_64.dll")) { throw "No ASan runtime beside the compiler in $dir" }

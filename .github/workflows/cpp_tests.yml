@@ -8,6 +8,7 @@ on:
             - master
             - devel
             - tests
+    pull_request:
     workflow_call:
     workflow_dispatch:
 

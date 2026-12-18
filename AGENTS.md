@@ -154,6 +154,10 @@ cmake --build build-tests && ctest --test-dir build-tests --output-on-failure -j
 
 ## CI
 
+The test workflows run on every pull request (`r_check.yml` and
+`cran_flavours.yml` when it touches what the R package builds) and on pushes
+to `master`, `main`, `devel`, `tests` and `ci-test`.
+
 - `run_tests.yml` — pytest on Linux x86/ARM, Windows x86/ARM, macOS Intel/ARM,
   Python 3.9–3.14, plus a clang job on Linux; also runs with the Bruker bridge on
   Linux/Windows.
@@ -165,7 +169,8 @@ cmake --build build-tests && ctest --test-dir build-tests --output-on-failure -j
   each OS with R release, all with `error_on = "warning"`. Warnings fail the
   job.
 - `cran_flavours.yml` — `--as-cran` on Linux setups mirroring CRAN's r-devel
-  machines, weekly and on release: fedora-clang rebuilt from CRAN's published
+  machines, weekly (only if the commit changed since the last scheduled run;
+  the `changed` job decides) and on release: fedora-clang rebuilt from CRAN's published
   recipe (LLVM release + libc++, R-devel from source;
   `.github/scripts/fedora_clang_check.sh`, runnable in a fresh `fedora:44`
   container), and R-hub images for fedora-gcc, debian-clang, gcc/clang

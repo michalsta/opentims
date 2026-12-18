@@ -6,12 +6,22 @@ name: CRAN flavours
 #   published recipe by .github/scripts/fedora_clang_check.sh (libc++);
 # - R-hub's images (https://github.com/r-hub/containers) for fedora-gcc,
 #   debian-clang and the sanitizer and valgrind checks.
-# Slow, so it runs weekly, on release (publish.yml calls it), by hand, and
-# when this workflow or its script changes.
+# Slow, so it runs on pull requests that touch what the R package builds,
+# weekly (only if the code changed since the last scheduled run), on release
+# (publish.yml calls it), by hand, and when this workflow or its script
+# changes.
 
 on:
   push:
     paths:
+      - '.github/workflows/cran_flavours.yml'
+      - '.github/scripts/fedora_clang_check.sh'
+  pull_request:
+    paths:
+      - 'src/opentimsr/**'
+      - 'src/opentims\+\+/**'
+      - 'pytest/test.d/**'
+      - 'CHANGELOG.md'
       - '.github/workflows/cran_flavours.yml'
       - '.github/scripts/fedora_clang_check.sh'
   schedule:
@@ -25,10 +35,48 @@ on:
         default: ''
 
 jobs:
+  changed:
+    # A scheduled run checks only if the commit differs from the last
+    # scheduled run that completed its checks (succeeded or failed); every
+    # other trigger always checks. No permissions are declared, so that
+    # publish.yml can call this workflow whatever it grants: the runs are read
+    # with the token if it may, else anonymously (the repository is public),
+    # and if neither works the checks run.
+    name: Changed since the last scheduled run
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.check.outputs.run }}
+    steps:
+      - id: check
+        env:
+          EVENT: ${{ github.event_name }}
+          TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.run_id }}
+          SHA: ${{ github.sha }}
+        run: |
+          if [ "$EVENT" != schedule ]; then echo "run=true" >> "$GITHUB_OUTPUT"; exit 0; fi
+          url="https://api.github.com/repos/$GITHUB_REPOSITORY/actions/workflows/cran_flavours.yml/runs?event=schedule&status=completed&per_page=20"
+          filter='[.workflow_runs[] | select(.id != ($id | tonumber) and (.conclusion == "success" or .conclusion == "failure"))][0].head_sha // empty'
+          last=""
+          for auth in "Authorization: Bearer $TOKEN" ""; do
+            if json=$(curl -fsSL ${auth:+-H "$auth"} -H "Accept: application/vnd.github+json" "$url"); then
+              last=$(printf '%s' "$json" | jq -r --arg id "$RUN_ID" "$filter") && break
+            fi
+          done
+          if [ -n "$last" ] && [ "$last" = "$SHA" ]; then
+            echo "Unchanged since the last scheduled run ($last): skipping the checks."
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Last scheduled run: ${last:-none found}; this commit: $SHA. Checking."
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+
   build:
     # Same as in r_check.yml; a separate artifact name, since publish.yml runs
     # both workflows and collects opentimsr-* artifacts for the release.
     name: Build source tarball
+    needs: changed
+    if: needs.changed.outputs.run == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5

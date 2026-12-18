@@ -89,8 +89,7 @@ include(GoogleTest)
 #------------------------------------------------------------------------------
 # Bundled third-party code, built from source (warnings off: not ours to fix)
 #------------------------------------------------------------------------------
-add_library(opentims_test_zstd STATIC)
-opentims_add_bundled_zstd(opentims_test_zstd)
+add_library(opentims_test_zstd STATIC "${OPENTIMS_SRC_DIR}/zstd/zstddeclib.c")
 target_include_directories(opentims_test_zstd PUBLIC "${OPENTIMS_SRC_DIR}/zstd")
 
 add_library(opentims_test_sqlite STATIC "${OPENTIMS_SRC_DIR}/sqlite/sqlite3.c")

@@ -57,13 +57,10 @@ them:
   `opentims_all.cpp`, and adding an R shim (plus `.Rbuildignore` if R should not
   ship it).
 - Bundled third-party code — do not edit: `zstd/`, `sqlite/`, `mio.hpp`
-  (and R's `mio.h`). Deliberate exceptions, both in `zstd/` (v1.6.0):
-  `zstddeclib.c` defines `ZSTD_DISABLE_ASM` only without `OPENTIMS_ZSTD_ASM`,
-  and `huf_decompress_amd64.S` (with upstream's `portability_macros.h`) has
-  a rewritten 4X1 loop, described in its header. CMake assembles it and
-  defines `OPENTIMS_ZSTD_ASM` wherever it builds the bundled zstd, except
-  with MSVC or `-DOPENTIMS_ZSTD_ASM=OFF`; other build paths (the Makefiles,
-  R) keep the C decoder. A zstd update must carry both changes over.
+  (and R's `mio.h`). One deliberate exception: `zstd/zstddeclib.c` (v1.6.0)
+  has a rewritten end of the 4X1 Huffman loop
+  (`HUF_4X1_DECODE_LAST_AND_RELOAD`, marked "OpenTIMS"); a zstd update must
+  carry it over.
 
 ## Changelog
 

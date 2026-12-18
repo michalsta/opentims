@@ -10,8 +10,7 @@ distributed under their own licences, reproduced below:
 - SQLite (src/opentims++/sqlite/), public domain
 - Zstandard decompressor (src/opentims++/zstd/), BSD licence
   (Zstandard is dual-licensed BSD/GPLv2; OpenTIMS uses it under the BSD licence)
-  OpenTIMS modifies huf_decompress_amd64.S and one line of zstddeclib.c;
-  the changes are described in those files
+  OpenTIMS modifies one loop of zstddeclib.c, marked "OpenTIMS" there
 - mio (src/opentims++/mio.hpp; R package: src/opentimsr/src/mio.h), MIT licence
 
 The opentims_bruker_bridge package (distributed separately, not part of

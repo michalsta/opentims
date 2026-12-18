@@ -47,13 +47,12 @@ Each release's section becomes the notes of its GitHub release, and
   and open-source m/z are now the same bits on ARM as on x86 (there the
   compiler used to fuse its multiply-add, a difference of a few ULP).
 - The bundled zstd decoder (Python wheels, and C++ builds without a system
-  zstd) uses zstd's x86-64 assembly for Huffman-coded literals on CPUs with
-  BMI2, with its main loop rewritten for this: it keeps everything in
-  registers and takes a shorter path to the next input bytes. Decoding
-  frames is about 5% faster on Alder Lake and 7% on Tiger Lake with GCC
-  builds; Clang builds gain little, as Clang already compiles zstd's C loop
-  about as well. Not with MSVC (`-DOPENTIMS_ZSTD_ASM=OFF` turns it off
-  elsewhere); the R package uses the system zstd as before.
+  zstd) reads Huffman-coded literals faster: its loop takes the bit count
+  for the next input bytes before the last symbol's shift rather than after
+  it, a shorter dependency chain. Decoding frames is about 6% faster with
+  GCC builds on Alder Lake and Tiger Lake, within 1% of zstd's x86 assembly,
+  which the bundled decoder still leaves out. Clang builds and ARM gain
+  under 1%. The R package uses the system zstd as before.
 - Large extractions (48 MiB of output or more, `OPENTIMS_STREAM_MIN_BYTES`
   overrides) into memory written before write their columns with stores
   that bypass the caches, as on x86 an ordinary store first reads the line

@@ -46,18 +46,21 @@ def _empty_arrays(specs):
     numpy's allocator: on Linux numpy marks large arrays for transparent huge
     pages, and with the kernel's default settings writing to them then stalls
     on defragmenting RAM whenever it is fragmented (2-6x slower extraction on
-    such a machine). Instead the arrays are marked only as far as free huge
-    pages reach (see huge_page_budget in opentims_pybind11.cpp), one budget for
-    all of them.
+    such a machine). Instead what happens follows opentimspy.set_huge_pages()
+    (by default: arrays marked only as far as free huge pages reach, and only
+    for extraction on up to 4 threads); the memory of dead arrays is kept for
+    reuse, up to a limit (see huge_page_plan in huge_pages.h and MappingCache
+    in opentims_pybind11.cpp). One pair of budgets for all of them.
     """
-    budget = opentimspy.opentimspy_cpp.huge_page_budget()
+    mark, fill = opentimspy.opentimspy_cpp.huge_page_budgets()
     arrays = []
     for shape, dtype, order in specs:
         shape = (shape,) if np.ndim(shape) == 0 else tuple(shape)
-        flat, hinted = opentimspy.opentimspy_cpp.empty_array(
-            int(np.prod(shape, dtype=np.int64)), np.dtype(dtype), budget
+        flat, hinted, filled = opentimspy.opentimspy_cpp.empty_array(
+            int(np.prod(shape, dtype=np.int64)), np.dtype(dtype), mark, fill
         )
-        budget -= hinted
+        mark -= hinted
+        fill -= filled
         arrays.append(flat.reshape(shape, order=order))
     return arrays
 
@@ -406,13 +409,18 @@ class OpenTIMS:
         frames = self._frame_ids(frames)
         try:
             size = self.peaks_per_frame_cnts(frames, convert=False)
+            own_arrays = not isinstance(columns, dict)
             arrays = (
-                self._sanitize_user_provided_arrays(size, columns, check=_sanitize)
-                if isinstance(columns, dict)
-                else self._get_empty_arrays(size, columns)
+                self._get_empty_arrays(size, columns)
+                if own_arrays
+                else self._sanitize_user_provided_arrays(size, columns, check=_sanitize)
             )
 
-            self.handle.extract_frames(frames, **arrays)  # packs arrays with data
+            # Our own arrays got their huge pages in _empty_arrays already;
+            # the caller's get them from the C++ core (see opentimspy.set_huge_pages).
+            self.handle.extract_frames(
+                frames, **arrays, huge_pages=not own_arrays
+            )  # packs arrays with data
         except RuntimeError as e:
             # C++ throws std::logic_error (mapped to RuntimeError by pybind11) when
             # no conversion method was set up before opening the handle.
@@ -587,7 +595,7 @@ class OpenTIMS:
         try:
             peaks_cnt = self.handle.no_peaks_in_frames(frames)
             X = _empty((peaks_cnt, 4), np.uint32, order="F")
-            self.handle.extract_frames(frames, X)
+            self.handle.extract_frames(frames, X, huge_pages=False)
             return X
         except IndexError:
             raise IndexError(
@@ -611,7 +619,7 @@ class OpenTIMS:
             raise RuntimeError("frame_arrays_slice: step must be > 0")
         peaks_cnt = self.handle.no_peaks_in_slice(start, stop, step)
         X = _empty((peaks_cnt, 4), np.uint32, order="F")
-        self.handle.extract_frames_slice(start, stop, step, X)
+        self.handle.extract_frames_slice(start, stop, step, X, huge_pages=False)
         return X
 
     def get_separate_frames(self, frame_ids, columns: COLUMNS_TYPE = all_columns):

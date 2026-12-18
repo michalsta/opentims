@@ -83,7 +83,6 @@ Each release's section becomes the notes of its GitHub release, and
 - `opentimspy.simd_level()`, `simd_levels_available()` and
   `set_simd_level(name)` report and choose the decoder's instruction set
   level.
-
 - Requires Python 3.10 or later: Python 3.9, past its end of life since
   October 2025, is no longer supported or tested. (Wheels for it were
   already not built.)

@@ -174,7 +174,7 @@ cmake --build build-tests && ctest --test-dir build-tests --output-on-failure -j
 ## CI
 
 - `run_tests.yml` — pytest on Linux x86/ARM, Windows x86/ARM, macOS Intel/ARM,
-  Python 3.9–3.14, plus a clang job on Linux; also runs with the Bruker bridge on
+  Python 3.10–3.14, plus a clang job on Linux; also runs with the Bruker bridge on
   Linux/Windows.
 - `rust_tests.yml` — the Rust crate (build, tests, clippy, `cargo package`) on
   Linux x86/ARM, macOS Intel/ARM, Windows x86/ARM, plus system SQLite/zstd on

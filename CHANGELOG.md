@@ -42,6 +42,9 @@ Each release's section becomes the notes of its GitHub release, and
 
 ### Python
 
+- Requires Python 3.10 or later: Python 3.9, past its end of life since
+  October 2025, is no longer supported or tested. (Wheels for it were
+  already not built.)
 - `OpenTIMS.sum_intensity_in_tof_ranges(frames, tof_start, tof_stop,
   min_intensity=0)` exposes that reduction: (regions, scans) integer arrays of
   half-open TOF ranges in, a (frames, regions, 2) `uint64` array of sums out.

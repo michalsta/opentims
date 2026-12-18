@@ -34,6 +34,7 @@
 #endif
 #include <functional>
 #include "opentims.h"
+#include "huge_pages.h"
 #include "tof2mz_converter.h"
 #include "scan2inv_ion_mobility_converter.h"
 #include "thread_mgr.h"
@@ -639,6 +640,15 @@ void TimsDataHandle::extract_frames_contiguous(const uint32_t* indexes,
             offset_or_null(retention_times, offset)};
         offset += frame_descs.at(indexes[ii]).num_peaks;
     }
+    // Large columns get transparent huge pages where free ones are at hand (huge_pages.h).
+    prepare_output_columns({{frame_ids, offset * sizeof(uint32_t)},
+                            {scan_ids, offset * sizeof(uint32_t)},
+                            {tofs, offset * sizeof(uint32_t)},
+                            {intensities, offset * sizeof(uint32_t)},
+                            {mzs, offset * sizeof(double)},
+                            {inv_ion_mobilities, offset * sizeof(double)},
+                            {retention_times, offset * sizeof(double)}},
+                           ThreadingManager::get_instance().get_no_opentims_threads());
     decode_frames(indexes, no_indexes, outputs);
 }
 

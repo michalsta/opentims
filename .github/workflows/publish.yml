@@ -2,6 +2,7 @@ name: Release
 
 # On a v* tag, build and test everything, then publish all of it or nothing:
 # - Python wheels and sdist, to PyPI;
+# - the Rust crate opentimsrust, to crates.io;
 # - opentimsr_X.tar.gz: the R source package (built on Linux, so the
 #   symlinks are resolved);
 # - opentimsr_X.zip: a Windows binary of it (no Rtools needed);
@@ -13,13 +14,19 @@ name: Release
 # check with and without --as-cran and on CRAN's Linux check setups
 # (cran_flavours.yml), and a tag that is not a pre-release also
 # needs a dated CHANGELOG.md section, which becomes the release notes. The
-# GitHub release is then prepared as a draft, the files go to PyPI, and only after
-# that is the draft made public. PyPI cannot be undone, so it runs once
-# everything that can fail on the GitHub side already has; if a later step
-# fails, re-running the failed jobs finishes the release (the PyPI upload
-# skips files already there).
+# GitHub release is then prepared as a draft, the files go to PyPI and the crate
+# to crates.io, and only after that is the draft made public. Neither registry
+# can be undone, so they run once everything that can fail on the GitHub side
+# already has; if a later step fails, re-running the failed jobs finishes the
+# release (the PyPI upload skips files already there, the crates.io upload a
+# version already there).
 #
-# This file must keep its name: PyPI's trusted publisher is bound to it.
+# This file must keep its name: PyPI's and crates.io's trusted publishers are
+# bound to it. crates.io accepts trusted publishing only for a crate that
+# exists, so the first upload of opentimsrust needs a CARGO_REGISTRY_TOKEN
+# secret (in the crates-io environment); once the trusted publisher is set up on
+# crates.io (repository michalsta/opentims, workflow publish.yml, environment
+# crates-io), the secret can go.
 #
 # Run manually (workflow_dispatch) without a tag to build and test everything
 # from the chosen branch; nothing is published and the files are only kept as
@@ -85,6 +92,27 @@ jobs:
             exit 1
           fi
 
+      # The crate's version is the pyproject.toml version in SemVer spelling:
+      # 1.2.0 -> 1.2.0, 1.2.0b4 -> 1.2.0-beta.4 (a -> alpha, rc -> rc).
+      - name: Compare pyproject.toml and the Rust crate's Cargo.toml
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          ref="${TAG:+refs/tags/$TAG}"
+          ref="${ref:-HEAD}"
+          py="$(git show "$ref:pyproject.toml" | sed -n 's/^version *= *"\(.*\)"/\1/p' | head -n 1)"
+          crate="$(git show "$ref:src/opentimsrust/Cargo.toml" | sed -n 's/^version *= *"\(.*\)"/\1/p' | head -n 1)"
+          want="$(echo "$py" | sed -E 's/^([0-9]+\.[0-9]+\.[0-9]+)a([0-9]+)$/\1-alpha.\2/; s/^([0-9]+\.[0-9]+\.[0-9]+)b([0-9]+)$/\1-beta.\2/; s/^([0-9]+\.[0-9]+\.[0-9]+)rc([0-9]+)$/\1-rc.\2/')"
+          echo "pyproject.toml: $py, Cargo.toml: $crate (expected $want)"
+          if ! echo "$want" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-(alpha|beta|rc)\.[0-9]+)?$'; then
+            echo "::error::pyproject.toml version $py has no SemVer spelling for the crate"
+            exit 1
+          fi
+          if [ "$crate" != "$want" ]; then
+            echo "::error::src/opentimsrust/Cargo.toml version $crate does not match pyproject.toml version $py (expected $want)"
+            exit 1
+          fi
+
       # A release needs a dated section in CHANGELOG.md ("## 1.2.2 (2026-10-30)",
       # not "(unreleased)"); it becomes the release notes. Pre-releases may go
       # without one, and a run without a tag only warns.
@@ -120,6 +148,18 @@ jobs:
   tests:
     needs: version
     uses: ./.github/workflows/run_tests.yml
+    with:
+      ref: ${{ needs.version.outputs.tag }}
+
+  rust_tests:
+    needs: version
+    uses: ./.github/workflows/rust_tests.yml
+    with:
+      ref: ${{ needs.version.outputs.tag }}
+
+  build_crate:
+    needs: version
+    uses: ./.github/workflows/build_crate.yml
     with:
       ref: ${{ needs.version.outputs.tag }}
 
@@ -214,7 +254,7 @@ jobs:
 
   draft_release:
     name: Prepare GitHub release (draft)
-    needs: [version, build_wheels, tests, r_check, cran_flavours, r_windows_binary, source_archive]
+    needs: [version, build_wheels, tests, rust_tests, build_crate, r_check, cran_flavours, r_windows_binary, source_archive]
     if: needs.version.outputs.tag != ''
     runs-on: ubuntu-latest
     permissions:
@@ -288,9 +328,55 @@ jobs:
         with:
           skip-existing: true
 
+  upload_crates_io:
+    name: Upload to crates.io
+    needs: [version, draft_release]
+    if: needs.version.outputs.tag != ''
+    runs-on: ubuntu-latest
+    environment: crates-io
+    permissions:
+      id-token: write
+    env:
+      HAS_CARGO_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN != '' }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.version.outputs.tag }}
+
+      - name: Toolchain
+        run: rustup update stable && rustup default stable
+
+      # Lets a re-run finish a release whose crate is already up.
+      - name: Already on crates.io?
+        id: exists
+        working-directory: src/opentimsrust
+        run: |
+          version="$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+          code="$(curl -s -o /dev/null -w '%{http_code}' -A 'opentims-release (github.com/michalsta/opentims)' \
+                  "https://crates.io/api/v1/crates/opentimsrust/$version")"
+          echo "opentimsrust $version: HTTP $code"
+          if [ "$code" = 200 ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::opentimsrust $version is already on crates.io; not uploading"
+          fi
+
+      # Trusted publishing (a short-lived token for this workflow run), unless a
+      # CARGO_REGISTRY_TOKEN secret is set: needed for the crate's first upload.
+      - name: Authenticate to crates.io
+        id: auth
+        if: steps.exists.outputs.exists != 'true' && env.HAS_CARGO_TOKEN != 'true'
+        uses: rust-lang/crates-io-auth-action@v1
+
+      - name: Publish
+        if: steps.exists.outputs.exists != 'true'
+        working-directory: src/opentimsrust
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token || secrets.CARGO_REGISTRY_TOKEN }}
+        run: cargo publish
+
   publish_release:
     name: Publish GitHub release
-    needs: [version, upload_pypi]
+    needs: [version, upload_pypi, upload_crates_io]
     if: needs.version.outputs.tag != ''
     runs-on: ubuntu-latest
     permissions:

@@ -154,9 +154,10 @@ cmake --build build-tests && ctest --test-dir build-tests --output-on-failure -j
 
 ## CI
 
-The test workflows run on every pull request (`r_check.yml` and
-`cran_flavours.yml` when it touches what the R package builds) and on pushes
-to `master`, `main`, `devel`, `tests` and `ci-test`.
+The C++ and Python suites run on every pull request and on pushes to
+`master`, `main`, `devel`, `tests` and `ci-test`; `r_check.yml` on pushes and
+pull requests that touch what the R package builds, `cran_flavours.yml` on
+such pull requests.
 
 - `run_tests.yml` — pytest on Linux x86/ARM, Windows x86/ARM, macOS Intel/ARM,
   Python 3.9–3.14, plus a clang job on Linux; also runs with the Bruker bridge on

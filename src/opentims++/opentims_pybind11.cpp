@@ -614,7 +614,9 @@ PYBIND11_MODULE(opentimspy_cpp, m) {
                                     if(itemsize != 0 && n > std::numeric_limits<size_t>::max() / itemsize)
                                         throw std::bad_alloc();
                                     const size_t nbytes = n * itemsize;
-                                    const size_t threads = ThreadingManager::get_instance().get_no_opentims_threads();
+                                    // Planned, not current: between extractions a Bruker threading manager
+                                    // says 1 thread (see get_no_opentims_threads_planned()).
+                                    const size_t threads = ThreadingManager::get_instance().get_no_opentims_threads_planned();
                                     OutputBlock* block;
                                     size_t hinted = 0, filled = 0;
                                     {
@@ -640,7 +642,7 @@ PYBIND11_MODULE(opentimspy_cpp, m) {
     // The (mark, fill) plan for an extraction now, in the current mode and with
     // the current number of threads (huge_page_plan()).
     m.def("huge_page_budgets", []() {
-        const auto b = huge_page_plan(ThreadingManager::get_instance().get_no_opentims_threads());
+        const auto b = huge_page_plan(ThreadingManager::get_instance().get_no_opentims_threads_planned());
         return py::make_tuple(b.mark, b.fill); });
     m.def("huge_page_plan_from", [](const std::string& mode, const std::string& enabled, const std::string& defrag,
                                     const std::string& buddyinfo, size_t threads, size_t page_size, size_t huge_size)

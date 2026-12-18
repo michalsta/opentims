@@ -249,3 +249,20 @@ TEST(HugePages, PreparationStaysInsideTheColumn)
 }
 
 #endif
+
+#include "thread_mgr.h"
+
+// Between extractions a Bruker threading manager is in converter threading and
+// says 1 thread; huge page plans must go by the threads extraction will use.
+TEST(HugePages, PlannedThreadsIgnoreConverterThreading)
+{
+    BrukerThreadingManager bruker(ThreadingManager::get_instance(), OPENTIMS_TEST_BRUKER_MODULE);
+    bruker.set_num_threads(8);
+    bruker.set_converter_threading();
+    EXPECT_EQ(bruker.get_no_opentims_threads(), 1u);
+    EXPECT_EQ(bruker.get_no_opentims_threads_planned(), size_t(8 * 1.2));
+    bruker.set_opentims_threading();
+    EXPECT_EQ(bruker.get_no_opentims_threads(), bruker.get_no_opentims_threads_planned());
+    bruker.set_shared_threading();
+    EXPECT_LE(bruker.get_no_opentims_threads(), bruker.get_no_opentims_threads_planned());
+}

@@ -636,6 +636,13 @@ private:
                        size_t n_threads,
                        const std::function<void(size_t, const TimsFrame&, char*, ZSTD_DCtx*)>& visit);
 
+    // As the public decode_frames(), calling before_decoding(n_threads) once the
+    // number of decoding threads is settled, before any output is written.
+    void decode_frames(const uint32_t* indexes,
+                       size_t no_indexes,
+                       const std::vector<FrameOutput>& outputs,
+                       const std::function<void(size_t)>& before_decoding);
+
 public:
     // Decode the requested frames into their outputs, in parallel when possible.
     void decode_frames(const uint32_t* indexes,

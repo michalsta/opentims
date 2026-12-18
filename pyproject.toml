@@ -20,14 +20,13 @@ classifiers = [
 	"Development Status :: 4 - Beta",
 	"Intended Audience :: Science/Research",
 	"Topic :: Scientific/Engineering :: Chemistry",
-	"Programming Language :: Python :: 3.9",
 	"Programming Language :: Python :: 3.10",
 	"Programming Language :: Python :: 3.11",
 	"Programming Language :: Python :: 3.12",
 	"Programming Language :: Python :: 3.13",
 	"Programming Language :: Python :: 3.14"
 ]
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 dependencies = [
 	"numpy"
 ]
@@ -54,7 +53,7 @@ testpaths = ["pytest"]
 
 [tool.cibuildwheel]
 enable = ["pypy"]
-skip = ["cp36-*", "cp37-*", "cp38-*", "pp37-*"]
+skip = ["cp36-*", "cp37-*", "cp38-*", "cp39-*", "pp37-*"]
 test-command = "python -m pytest {project}/pytest"
 test-extras = ["pytest"]
 

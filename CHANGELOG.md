@@ -9,6 +9,16 @@ Each release's section becomes the notes of its GitHub release, and
 
 ## 1.3.0 (unreleased)
 
+### Rust
+
+- New: `opentimsrust`, Rust bindings in `src/opentimsrust`. The core is
+  compiled into the crate; SQLite and zstd come from `libsqlite3-sys` and
+  `zstd-sys`. Covers opening datasets (converter choice, pressure
+  compensation), frame metadata, multithreaded extraction of any column
+  subset into new or caller-provided buffers, per-frame TIC,
+  `sum_intensity_in_tof_ranges`, per-frame peak visitors, the four
+  converters, and Bruker's library through `setup_bruker`.
+
 ### Core
 
 - `TimsFrame::for_each_peak(visit, buffer, ctx)` calls `visit(scan, tof,
@@ -43,6 +53,9 @@ Each release's section becomes the notes of its GitHub release, and
 
 ### Python
 
+- Requires Python 3.10 or later: Python 3.9, past its end of life since
+  October 2025, is no longer supported or tested. (Wheels for it were
+  already not built.)
 - `OpenTIMS.sum_intensity_in_tof_ranges(frames, tof_start, tof_stop,
   min_intensity=0)` exposes that reduction: (regions, scans) integer arrays of
   half-open TOF ranges in, a (frames, regions, 2) `uint64` array of sums out.

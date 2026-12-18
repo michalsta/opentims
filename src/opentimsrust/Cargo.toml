@@ -1,0 +1,49 @@
+[package]
+name = "opentimsrust"
+version = "1.2.3"
+edition = "2021"
+rust-version = "1.70"
+description = "Rust bindings to OpenTIMS: an open-source reader for Bruker timsTOF data (.d folders)."
+license = "MIT"
+authors = ["Michał Startek", "Mateusz Łącki"]
+repository = "https://github.com/michalsta/opentims"
+readme = "README.md"
+keywords = ["mass-spectrometry", "timstof", "bruker", "proteomics"]
+categories = ["science", "parser-implementations", "api-bindings"]
+build = "build.rs"
+include = [
+    "Cargo.toml",
+    "README.md",
+    "LICENCE",
+    "NOTICE",
+    "build.rs",
+    "src/**/*.rs",
+    "csrc/*.cpp",
+    "examples/*.rs",
+    "tests/*.rs",
+    "opentims++/*.h",
+    "opentims++/*.hpp",
+    "opentims++/*.cpp",
+    "!opentims++/opentims_pybind11.cpp",
+    "opentims++/sqlite/sqlite3.h",
+    "opentims++/zstd/*.h",
+]
+
+[features]
+default = ["bundled-sqlite"]
+# Build SQLite from source (through libsqlite3-sys) instead of linking the system library.
+bundled-sqlite = ["libsqlite3-sys/bundled"]
+# Link the system libzstd (found with pkg-config) instead of building zstd from source.
+system-zstd = ["zstd-sys/pkg-config"]
+
+[dependencies]
+# SQLite and zstd come from the ecosystem's -sys crates rather than from the copies
+# bundled in opentims++, so that a program also using rusqlite or zstd links one
+# copy of each instead of failing on duplicate symbols.
+# Any version: only long-stable SQLite functions are called, and a wide range lets
+# cargo unify with the version rusqlite (or another user) requires.
+libsqlite3-sys = ">=0.28, <1"
+zstd-sys = { version = "2", default-features = false }
+
+[build-dependencies]
+cc = "1.1"

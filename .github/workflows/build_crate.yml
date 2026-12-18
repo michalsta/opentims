@@ -1,0 +1,53 @@
+name: Rust crate
+
+# Builds the crate's .crate package (what crates.io would receive) and tests the
+# package itself, unpacked away from the repository, so that a file missing from
+# Cargo.toml's include list fails here rather than for crates.io users.
+# publish.yml calls it before a release; run it by hand to check a branch.
+
+on:
+    workflow_call:
+        inputs:
+            ref:
+                description: Git ref to build (default the triggering commit)
+                type: string
+                default: ''
+    workflow_dispatch:
+
+jobs:
+  build_crate:
+    name: Package and test the crate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.ref }}
+
+      - name: Toolchain
+        run: rustup update stable && rustup default stable
+
+      # cargo package resolves the symlinks (opentims++, LICENCE, NOTICE) into
+      # copies, and builds the packaged sources once (verification).
+      - name: Package
+        working-directory: src/opentimsrust
+        run: |
+          cargo package
+          cargo package --list > ../../crate-files.txt
+          ls -l target/package/*.crate
+
+      # The test data is not packaged (tests/test.d is a symlink to pytest/test.d),
+      # so it is put back next to the unpacked crate.
+      - name: Test the unpacked package
+        run: |
+          mkdir unpacked
+          tar xzf src/opentimsrust/target/package/opentimsrust-*.crate -C unpacked
+          cd unpacked/opentimsrust-*
+          cp -r "$GITHUB_WORKSPACE/pytest/test.d" tests/test.d
+          cargo test
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: rust-crate
+          path: |
+            src/opentimsrust/target/package/*.crate
+            crate-files.txt

@@ -199,11 +199,7 @@ OpenSourceTof2MzConverter::OpenSourceTof2MzConverter(
 
 void OpenSourceTof2MzConverter::convert(uint32_t, double* mzs, const double* tofs, uint32_t size)
 {
-    for (uint32_t i = 0; i < size; ++i)
-    {
-        double val = intercept_ + slope_ * tofs[i];
-        mzs[i] = val * val;
-    }
+    opentims_simd::decode_kernels().tof_to_mz_f64(mzs, tofs, size, intercept_, slope_);
 }
 
 void OpenSourceTof2MzConverter::convert(uint32_t, double* mzs, const uint32_t* tofs, uint32_t size)

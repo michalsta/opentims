@@ -268,7 +268,7 @@ inline float64x2_t opaque(float64x2_t x)
 // One value, clamped: the definition.
 inline uint32_t correct_one_clamped(uint32_t v, double c)
 {
-    double x = double(v) * c + 0.5;
+    double x = mul_unfused(double(v), c) + 0.5;
 #if OPENTIMS_SIMD_X86
     x = x > 0.0 ? x : 0.0;               // also 0 for a NaN
     x = x < uint32_max ? x : uint32_max;
@@ -287,7 +287,7 @@ inline uint32_t correct_one_clamped(uint32_t v, double c)
 // holds for any sane factor (e.g. 2, from a 50 ms accumulation).
 inline bool needs_clamping(double c, double top)
 {
-    return !(c >= 0.0) || !(top * c + 0.5 < uint32_max);
+    return !(c >= 0.0) || !(mul_unfused(top, c) + 0.5 < uint32_max);
 }
 
 void correct_clamped(uint32_t* OPENTIMS_SIMD_RESTRICT v, std::size_t n, double c)
@@ -300,7 +300,7 @@ void correct_clamped(uint32_t* OPENTIMS_SIMD_RESTRICT v, std::size_t n, double c
 void correct_unclamped_plain(uint32_t* OPENTIMS_SIMD_RESTRICT v, std::size_t n, double c)
 {
     for(std::size_t i = 0; i < n; i++)
-        v[i] = uint32_t(double(v[i]) * c + 0.5);
+        v[i] = uint32_t(mul_unfused(double(v[i]), c) + 0.5);
 }
 #endif
 
@@ -447,11 +447,22 @@ void correct(uint32_t* v, std::size_t n, double c)
 }
 #endif
 
-// ---- TOF to m/z, the open-source converter: (intercept + slope * tof)^2. ----
-// The conversion of uint32 to double is exact on every route, and nothing is
-// fused, so every level gives the bits of the plain expression on x86.
+// ---- The open-source converters: y = intercept + slope * x, squared for m/z
+// (sqrt(m/z) is linear in TOF), 1/K0 as it is. ----
+// Converting uint32 to double is exact on every route, and nothing is fused,
+// so every level, on x86 and ARM alike, gives the bits of the plain expression
+// evaluated without FMA. The scalar tails use mul_unfused, as R builds this file
+// without -ffp-contract=off.
 
-void tof_to_mz(double* mz, const uint32_t* tofs, std::size_t n, double intercept, double slope)
+template<bool Square>
+inline double affine_one(double x, double intercept, double slope)
+{
+    const double y = intercept + mul_unfused(slope, x);
+    return Square ? y * y : y;
+}
+
+template<bool Square>
+void affine_u32(double* out, const uint32_t* in, std::size_t n, double intercept, double slope)
 {
     std::size_t i = 0;
 #if OPENTIMS_SIMD_AVX512
@@ -459,8 +470,9 @@ void tof_to_mz(double* mz, const uint32_t* tofs, std::size_t n, double intercept
     for(; i + 32 <= n; i += 32)
         for(std::size_t q = 0; q < 32; q += 8)
         {
-            const __m512d x = _mm512_add_pd(ic, _mm512_mul_pd(sl, _mm512_cvtepu32_pd(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(tofs + i + q)))));
-            _mm512_storeu_pd(mz + i + q, _mm512_mul_pd(x, x));
+            __m512d x = _mm512_add_pd(ic, _mm512_mul_pd(sl, _mm512_cvtepu32_pd(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(in + i + q)))));
+            if constexpr(Square) x = _mm512_mul_pd(x, x);
+            _mm512_storeu_pd(out + i + q, x);
         }
 #elif OPENTIMS_SIMD_AVX2
     // Zero-extended to 64 bits, the exponent of 2^52 ORed in, 2^52 subtracted.
@@ -469,10 +481,11 @@ void tof_to_mz(double* mz, const uint32_t* tofs, std::size_t n, double intercept
     for(; i + 16 <= n; i += 16)
         for(std::size_t q = 0; q < 16; q += 4)
         {
-            const __m128i t = _mm_loadu_si128(reinterpret_cast<const __m128i*>(tofs + i + q));
+            const __m128i t = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + i + q));
             const __m256d u = _mm256_sub_pd(_mm256_castsi256_pd(_mm256_or_si256(_mm256_cvtepu32_epi64(t), t52_bits)), t52);
-            const __m256d x = _mm256_add_pd(ic, _mm256_mul_pd(sl, u));
-            _mm256_storeu_pd(mz + i + q, _mm256_mul_pd(x, x));
+            __m256d x = _mm256_add_pd(ic, _mm256_mul_pd(sl, u));
+            if constexpr(Square) x = _mm256_mul_pd(x, x);
+            _mm256_storeu_pd(out + i + q, x);
         }
 #elif OPENTIMS_SIMD_SSE2
     const __m128d ic = _mm_set1_pd(intercept), sl = _mm_set1_pd(slope), t52 = _mm_set1_pd(two52);
@@ -480,30 +493,95 @@ void tof_to_mz(double* mz, const uint32_t* tofs, std::size_t n, double intercept
     for(; i + 8 <= n; i += 8)
         for(std::size_t q = 0; q < 8; q += 4)
         {
-            const __m128i t = _mm_loadu_si128(reinterpret_cast<const __m128i*>(tofs + i + q));
+            const __m128i t = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + i + q));
             __m128d x = _mm_sub_pd(_mm_castsi128_pd(_mm_unpacklo_epi32(t, exponent)), t52);
             __m128d y = _mm_sub_pd(_mm_castsi128_pd(_mm_unpackhi_epi32(t, exponent)), t52);
             x = _mm_add_pd(ic, _mm_mul_pd(sl, x));
             y = _mm_add_pd(ic, _mm_mul_pd(sl, y));
-            _mm_storeu_pd(mz + i + q, _mm_mul_pd(x, x));
-            _mm_storeu_pd(mz + i + q + 2, _mm_mul_pd(y, y));
+            if constexpr(Square) { x = _mm_mul_pd(x, x); y = _mm_mul_pd(y, y); }
+            _mm_storeu_pd(out + i + q, x);
+            _mm_storeu_pd(out + i + q + 2, y);
         }
 #elif OPENTIMS_SIMD_NEON
     const float64x2_t ic = vdupq_n_f64(intercept), sl = vdupq_n_f64(slope);
     for(; i + 4 <= n; i += 4)
     {
-        const uint32x4_t t = vld1q_u32(tofs + i);
-        const float64x2_t x = vaddq_f64(ic, opaque(vmulq_f64(sl, vcvtq_f64_u64(vmovl_u32(vget_low_u32(t))))));
-        const float64x2_t y = vaddq_f64(ic, opaque(vmulq_f64(sl, vcvtq_f64_u64(vmovl_high_u32(t)))));
-        vst1q_f64(mz + i, vmulq_f64(x, x));
-        vst1q_f64(mz + i + 2, vmulq_f64(y, y));
+        const uint32x4_t t = vld1q_u32(in + i);
+        float64x2_t x = vaddq_f64(ic, opaque(vmulq_f64(sl, vcvtq_f64_u64(vmovl_u32(vget_low_u32(t))))));
+        float64x2_t y = vaddq_f64(ic, opaque(vmulq_f64(sl, vcvtq_f64_u64(vmovl_high_u32(t)))));
+        if constexpr(Square) { x = vmulq_f64(x, x); y = vmulq_f64(y, y); }
+        vst1q_f64(out + i, x);
+        vst1q_f64(out + i + 2, y);
     }
 #endif
     for(; i < n; i++)
+        out[i] = affine_one<Square>(double(in[i]), intercept, slope);
+}
+
+template<bool Square>
+void affine_f64(double* out, const double* in, std::size_t n, double intercept, double slope)
+{
+    std::size_t i = 0;
+#if OPENTIMS_SIMD_AVX512
+    const __m512d ic = _mm512_set1_pd(intercept), sl = _mm512_set1_pd(slope);
+    for(; i + 16 <= n; i += 16)
+        for(std::size_t q = 0; q < 16; q += 8)
+        {
+            __m512d x = _mm512_add_pd(ic, _mm512_mul_pd(sl, _mm512_loadu_pd(in + i + q)));
+            if constexpr(Square) x = _mm512_mul_pd(x, x);
+            _mm512_storeu_pd(out + i + q, x);
+        }
+#elif OPENTIMS_SIMD_AVX2
+    const __m256d ic = _mm256_set1_pd(intercept), sl = _mm256_set1_pd(slope);
+    for(; i + 8 <= n; i += 8)
+        for(std::size_t q = 0; q < 8; q += 4)
+        {
+            __m256d x = _mm256_add_pd(ic, _mm256_mul_pd(sl, _mm256_loadu_pd(in + i + q)));
+            if constexpr(Square) x = _mm256_mul_pd(x, x);
+            _mm256_storeu_pd(out + i + q, x);
+        }
+#elif OPENTIMS_SIMD_SSE2
+    const __m128d ic = _mm_set1_pd(intercept), sl = _mm_set1_pd(slope);
+    for(; i + 4 <= n; i += 4)
+        for(std::size_t q = 0; q < 4; q += 2)
+        {
+            __m128d x = _mm_add_pd(ic, _mm_mul_pd(sl, _mm_loadu_pd(in + i + q)));
+            if constexpr(Square) x = _mm_mul_pd(x, x);
+            _mm_storeu_pd(out + i + q, x);
+        }
+#elif OPENTIMS_SIMD_NEON
+    const float64x2_t ic = vdupq_n_f64(intercept), sl = vdupq_n_f64(slope);
+    for(; i + 4 <= n; i += 4)
     {
-        const double x = intercept + slope * double(tofs[i]);
-        mz[i] = x * x;
+        float64x2_t x = vaddq_f64(ic, opaque(vmulq_f64(sl, vld1q_f64(in + i))));
+        float64x2_t y = vaddq_f64(ic, opaque(vmulq_f64(sl, vld1q_f64(in + i + 2))));
+        if constexpr(Square) { x = vmulq_f64(x, x); y = vmulq_f64(y, y); }
+        vst1q_f64(out + i, x);
+        vst1q_f64(out + i + 2, y);
     }
+#endif
+    for(; i < n; i++)
+        out[i] = affine_one<Square>(in[i], intercept, slope);
+}
+
+void tof_to_mz(double* mz, const uint32_t* tofs, std::size_t n, double intercept, double slope)
+{
+    affine_u32<true>(mz, tofs, n, intercept, slope);
+}
+
+void tof_to_mz_f64(double* mz, const double* tofs, std::size_t n, double intercept, double slope)
+{
+    affine_f64<true>(mz, tofs, n, intercept, slope);
+}
+
+void scan_to_im(double* im, const uint32_t* scans, std::size_t n, double intercept, double slope)
+{
+    affine_u32<false>(im, scans, n, intercept, slope);
+}
+
+void scan_to_im_f64(double* im, const double* scans, std::size_t n, double intercept, double slope)
+{
+    affine_f64<false>(im, scans, n, intercept, slope);
 }
 
 // ---- Running sums: v[i] = start + v[0] + ... + v[i], modulo 2^32. ----
@@ -677,7 +755,8 @@ constexpr std::size_t lanes()
 
 extern const DecodeKernels kernels;
 extern const DecodeKernels kernels = { &unshuffle, &unshuffle_pairs, &correct,
-                                       &tof_to_mz, &prefix_sum,
+                                       &tof_to_mz, &tof_to_mz_f64, &scan_to_im, &scan_to_im_f64,
+                                       &prefix_sum,
                                        &stream_copy32, &stream_fill32, &stream_fill64, &stream_fence,
                                        isa_name(), lanes() };
 

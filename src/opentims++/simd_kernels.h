@@ -63,6 +63,12 @@ typedef void (*correct_fn)(uint32_t* v, std::size_t n, double correction);
 //! mz[i] = (intercept + slope * tofs[i])^2, the open-source TOF to m/z
 //! conversion: multiply and add not fused, so the same bits at every level.
 typedef void (*tof_to_mz_fn)(double* mz, const uint32_t* tofs, std::size_t n, double intercept, double slope);
+//! The same from TOFs given as doubles.
+typedef void (*tof_to_mz_f64_fn)(double* mz, const double* tofs, std::size_t n, double intercept, double slope);
+//! im[i] = intercept + slope * scans[i], the open-source scan to 1/K0
+//! conversion, unfused likewise; from scan numbers as uint32 or double.
+typedef void (*scan_to_im_fn)(double* im, const uint32_t* scans, std::size_t n, double intercept, double slope);
+typedef void (*scan_to_im_f64_fn)(double* im, const double* scans, std::size_t n, double intercept, double slope);
 
 //! v[i] = start + v[0] + ... + v[i] for i < n, modulo 2^32 (TOFs from their
 //! deltas). Returns the last sum (start if n is 0).
@@ -84,6 +90,9 @@ struct DecodeKernels {
     unshuffle_pairs_fn unshuffle_pairs;
     correct_fn         correct_intensities;
     tof_to_mz_fn       tof_to_mz;
+    tof_to_mz_f64_fn   tof_to_mz_f64;
+    scan_to_im_fn      scan_to_im;
+    scan_to_im_f64_fn  scan_to_im_f64;
     prefix_sum_fn      prefix_sum;
     stream_copy_fn     stream_copy32;
     stream_fill32_fn   stream_fill32;
@@ -101,6 +110,28 @@ enum SimdLevel {
     SIMD_LEVEL_V4       = 3,  /*!< x86-64-v4: AVX-512 F, BW, DQ and VL. */
     SIMD_LEVEL_COUNT    = 4
 };
+
+//! a * b, rounded to a double and never fused with a following addition into
+//! a multiply-add, whatever the compiler's -ffp-contract setting or the build
+//! path (R and unity builds pass no flags per file). Where fusing is possible
+//! (FMA hardware: AArch64, x86 built with FMA) an empty asm statement makes the
+//! product opaque; elsewhere it is a plain multiply. static: each translation
+//! unit gets its own copy, so no level's code can stand in for another's.
+static inline double mul_unfused(double a, double b)
+{
+    double p = a * b;
+#if (defined(__GNUC__) || defined(__clang__)) && \
+    (defined(__aarch64__) || defined(__FMA__) || defined(__FP_FAST_FMA) || defined(__ARM_FEATURE_FMA))
+#  if defined(__aarch64__) || defined(__arm__)
+    __asm__("" : "+w"(p));
+#  elif (defined(__x86_64__) || defined(__i386__)) && defined(__SSE2__)
+    __asm__("" : "+x"(p));
+#  else
+    __asm__("" : "+m"(p));
+#  endif
+#endif
+    return p;
+}
 
 //! The kernels selected for this machine: resolved on first call.
 const DecodeKernels& decode_kernels();

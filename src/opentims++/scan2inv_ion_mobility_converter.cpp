@@ -6,6 +6,7 @@
  */
 
 #include "scan2inv_ion_mobility_converter.h"
+#include "simd_kernels.h"
 #include "parse_number.h"
 
 #ifndef OPENTIMS_BUILDING_R
@@ -225,18 +226,18 @@ OpenSourceScan2ImConverter::OpenSourceScan2ImConverter(
     slope_ = (im_min - im_max) / static_cast<double>(scan_max_index);
 }
 
+// intercept + slope * scan in the level's vector kernel, never fused, so the
+// same bits on every CPU and platform.
 void OpenSourceScan2ImConverter::convert(uint32_t, double* inv_ion_mobilities,
     const double* scans, uint32_t size)
 {
-    for (uint32_t i = 0; i < size; ++i)
-        inv_ion_mobilities[i] = intercept_ + slope_ * scans[i];
+    opentims_simd::decode_kernels().scan_to_im_f64(inv_ion_mobilities, scans, size, intercept_, slope_);
 }
 
 void OpenSourceScan2ImConverter::convert(uint32_t, double* inv_ion_mobilities,
     const uint32_t* scans, uint32_t size)
 {
-    for (uint32_t i = 0; i < size; ++i)
-        inv_ion_mobilities[i] = intercept_ + slope_ * static_cast<double>(scans[i]);
+    opentims_simd::decode_kernels().scan_to_im(inv_ion_mobilities, scans, size, intercept_, slope_);
 }
 
 void OpenSourceScan2ImConverter::inverse_convert(uint32_t, uint32_t* scans,

@@ -100,7 +100,8 @@ class TimsFrame
     {
         // Exact: every uint32 is representable as a double.
         constexpr double uint32_max = static_cast<double>((std::numeric_limits<uint32_t>::max)());
-        double x = static_cast<double>(raw) * correction + 0.5;
+        // Unfused, as the kernels: the same bits on every platform.
+        double x = opentims_simd::mul_unfused(static_cast<double>(raw), correction) + 0.5;
 #ifdef OPENTIMS_X86
         x = x > 0.0 ? x : 0.0;
         x = x < uint32_max ? x : uint32_max;

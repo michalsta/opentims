@@ -244,6 +244,52 @@ TEST(Simd, TofToMzMatchesDefinition)
     }
 }
 
+// The other open-source converter kernels: (a + b * x)^2 from doubles, and
+// a + b * x from uint32 and doubles, bit for bit against the unfused definition.
+TEST(Simd, ConverterKernelsMatchDefinition)
+{
+    std::mt19937 rng(9753);
+    const double params[][2] = {{9.123456789, 1.234567e-4}, {0.0, 1.0}, {-3.5, 2.5e-5}, {1.6, -1.1e-3}};
+    for(SimdLevel l : available_levels())
+    {
+        LevelGuard guard;
+        ASSERT_TRUE(set_simd_level(l));
+        const DecodeKernels& k = decode_kernels();
+        for(const auto& p : params)
+            for(size_t n : kLengths)
+                for(size_t offset = 0; offset < 3; offset++)
+                {
+                    std::vector<uint32_t> u(n + offset);
+                    std::vector<double> d(n + offset);
+                    for(size_t i = 0; i < u.size(); i++)
+                    {
+                        u[i] = (i % 7 == 0) ? (i % 2 ? 0xffffffffu : 0u) : static_cast<uint32_t>(rng() >> (rng() % 32));
+                        d[i] = (i % 5 == 0) ? static_cast<double>(u[i]) : std::ldexp(static_cast<double>(rng()), -static_cast<int>(rng() % 40));
+                    }
+                    for(int which = 0; which < 3; which++)
+                    {
+                        std::vector<double> out(n + offset + 1, -1.0);
+                        if(which == 0) k.tof_to_mz_f64(out.data() + offset, d.data() + offset, n, p[0], p[1]);
+                        if(which == 1) k.scan_to_im(out.data() + offset, u.data() + offset, n, p[0], p[1]);
+                        if(which == 2) k.scan_to_im_f64(out.data() + offset, d.data() + offset, n, p[0], p[1]);
+                        for(size_t i = 0; i < n; i++)
+                        {
+                            const double x = which == 1 ? static_cast<double>(u[offset + i]) : d[offset + i];
+                            volatile double product = p[1] * x;
+                            const double y = p[0] + product;
+                            const double expected = which == 0 ? y * y : y;
+                            ASSERT_EQ(std::memcmp(&out[offset + i], &expected, sizeof(double)), 0)
+                                << simd_level_name(l) << " kernel " << which << " x=" << x << " n=" << n << " i=" << i
+                                << " got " << out[offset + i] << " expected " << expected;
+                        }
+                        ASSERT_EQ(out[offset + n], -1.0) << "wrote past the end";
+                        for(size_t i = 0; i < offset; i++)
+                            ASSERT_EQ(out[i], -1.0) << "wrote before the start";
+                    }
+                }
+    }
+}
+
 TEST(Simd, PrefixSumMatchesDefinition)
 {
     std::mt19937 rng(1357);

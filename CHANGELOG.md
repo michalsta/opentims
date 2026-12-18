@@ -43,9 +43,15 @@ Each release's section becomes the notes of its GitHub release, and
   (`OPENTIMS_SIMD_LEVEL=baseline`, `v2`, `v3` or `v4` forces one). With the
   open-source converters (or Bruker's with lookup tables), m/z is converted
   while each chunk is still in cache, 1/K0 once per scan rather than per
-  peak, and every column is written once. Every level gives the same values,
-  and open-source m/z are now the same bits on ARM as on x86 (there the
-  compiler used to fuse its multiply-add, a difference of a few ULP).
+  peak, and every column is written once. Every level gives the same values.
+- Results are now the same bits on every platform and build: no multiply is
+  fused with the following add into an FMA (on ARM, or x86 built with FMA,
+  compilers used to fuse some of them, depending on flags and build path), in
+  the open-source m/z and 1/K0 converters or in the intensity correction.
+  Before, ARM's m/z and 1/K0 differed from x86's by about an ULP and, very
+  rarely, an intensity by one. Fusing would gain under 1% (measured on Alder
+  Lake, Tiger Lake and M1). The converters' double-input calls are now
+  vectorised too.
 - The bundled zstd decoder (Python wheels, and C++ builds without a system
   zstd) reads Huffman-coded literals faster: its loop takes the bit count
   for the next input bytes before the last symbol's shift rather than after

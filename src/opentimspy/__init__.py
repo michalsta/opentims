@@ -153,4 +153,38 @@ def set_simd_level(level):
     return opentimspy_cpp.set_simd_level(level)
 
 
+def set_huge_pages(mode):
+    """
+    Choose how large extraction outputs get transparent huge pages (Linux).
+
+    mode: "auto" (the default), "on" or "off"; True and False mean "on" and "off".
+
+    - "auto": with up to 4 extraction threads (see set_num_threads), large
+      output arrays, both those OpenTIMS allocates and those passed to query()
+      as a dict, are marked for huge pages as far as the kernel has free ones
+      at hand, so that nothing waits for memory to be defragmented. That made
+      1-2 threaded extraction a quarter to a third faster. With more threads
+      memory bandwidth decides, ordinary pages were faster, and memory is left
+      alone.
+    - "on": mark them whatever the thread count and free memory, and fill them
+      up front with more than 4 threads. On a machine with fragmented memory
+      the kernel then defragments while extraction waits, which can make it
+      several times slower.
+    - "off": never touch output memory.
+
+    The environment variable OPENTIMS_HUGE_PAGES=auto|on|off, set before the
+    first query, does the same. Elsewhere than on Linux this does nothing.
+    """
+    if mode is True:
+        mode = "on"
+    elif mode is False:
+        mode = "off"
+    opentimspy_cpp.set_huge_pages_mode(str(mode))
+
+
+def huge_pages_mode():
+    """The current huge pages mode, "auto", "on" or "off": see set_huge_pages()."""
+    return opentimspy_cpp.huge_pages_mode()
+
+
 __version__ = importlib.metadata.version("opentimspy")

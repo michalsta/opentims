@@ -37,6 +37,7 @@
 #endif
 #include <functional>
 #include "opentims.h"
+#include "huge_pages.h"
 #include "tof2mz_converter.h"
 #include "scan2inv_ion_mobility_converter.h"
 #include "thread_mgr.h"
@@ -803,7 +804,20 @@ void TimsDataHandle::extract_frames_contiguous(const uint32_t* indexes,
             offset_or_null(retention_times, offset)};
         offset += frame_descs.at(indexes[ii]).num_peaks;
     }
-    decode_frames(indexes, no_indexes, outputs);
+    // Large columns get transparent huge pages where they pay (huge_pages.h), which
+    // depends on the number of threads: settled inside decode_frames().
+    const size_t total = offset;
+    auto prepare = [&](size_t n_threads) {
+        prepare_output_columns({{frame_ids, total * sizeof(uint32_t)},
+                                {scan_ids, total * sizeof(uint32_t)},
+                                {tofs, total * sizeof(uint32_t)},
+                                {intensities, total * sizeof(uint32_t)},
+                                {mzs, total * sizeof(double)},
+                                {inv_ion_mobilities, total * sizeof(double)},
+                                {retention_times, total * sizeof(double)}},
+                               n_threads);
+    };
+    decode_frames(indexes, no_indexes, outputs, prepare);
 }
 
 
@@ -837,6 +851,14 @@ bool page_resident(const void* p)
 void TimsDataHandle::decode_frames(const uint32_t* indexes,
                                    size_t no_indexes,
                                    const std::vector<FrameOutput>& outputs)
+{
+    decode_frames(indexes, no_indexes, outputs, std::function<void(size_t)>());
+}
+
+void TimsDataHandle::decode_frames(const uint32_t* indexes,
+                                   size_t no_indexes,
+                                   const std::vector<FrameOutput>& outputs,
+                                   const std::function<void(size_t)>& before_decoding)
 {
     // Decoding is a const function of the frame, so threads may decode the same
     // frame concurrently; still, decode each distinct frame only once, using the
@@ -883,6 +905,8 @@ void TimsDataHandle::decode_frames(const uint32_t* indexes,
     else
         ThreadingManager::get_instance().set_opentims_threading();
     const size_t n_threads = (std::min)(ThreadingManager::get_instance().get_no_opentims_threads(), to_decode.size());
+    if(before_decoding)
+        before_decoding((std::max)(n_threads, size_t(1)));
 
     // Outputs far larger than the caches are written with stores that bypass
     // them: an ordinary store first reads the line it writes from memory.

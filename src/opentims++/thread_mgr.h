@@ -42,6 +42,12 @@ class ThreadingManager
     void set_threading();
 
     virtual size_t get_no_opentims_threads() = 0;
+
+    // Threads an extraction decoding with opentims alone will use, whatever the
+    // current threading type: between extractions a Bruker manager is left in
+    // converter threading, where get_no_opentims_threads() says 1. An upper
+    // bound for extractions that call Bruker's library (shared threading).
+    size_t get_no_opentims_threads_planned() const;
 };
 
 class DefaultThreadingManager final : public ThreadingManager

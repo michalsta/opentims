@@ -77,6 +77,17 @@ Each release's section becomes the notes of its GitHub release, and
   threads (Alder Lake, Tiger Lake), 15-25% faster single-threaded.
 - Threaded extraction no longer zeroes a buffer for the largest frame per
   thread and call.
+- On Linux, `extract_frames` and `extract_frames_slice` give callers' own
+  output columns of 32 MiB or more transparent huge pages, where the kernel
+  hands them out on request (`enabled=madvise`, the common default) and has
+  free ones at hand (`/proc/buddyinfo`), so that nothing waits for memory to
+  be compacted. With 1-2 extraction threads this made whole-dataset
+  extraction 24-37% faster (i7-11850H); with more than 4 threads, where
+  memory bandwidth decides, ordinary pages were faster and memory is left
+  alone. Memory contents are never changed. `set_huge_pages_mode()` chooses
+  `HugePagesMode::Auto` (default), `On` (mark whatever the thread count and
+  free memory, filling ahead above 4 threads) or `Off`; so does the
+  environment variable `OPENTIMS_HUGE_PAGES=auto|on|off` (`huge_pages.h`).
 
 ### Python
 
@@ -103,14 +114,15 @@ Each release's section becomes the notes of its GitHub release, and
   random access to them afterwards; with larger pages (e.g. Apple silicon
   under Asahi Linux) they are not, as there filling huge pages cost more than
   they gained. The arrays are ordinary numpy arrays as before.
-- Threaded extraction no longer spends most of its kernel time zeroing huge
-  pages that are thrown away. When several threads first touch the same 2 MiB
-  of an output array at once, the kernel zeroes a huge page for each and
-  keeps one; with 8 threads 3.6 to 4.4 were zeroed per page kept. What will
-  get huge pages is now filled before extraction, by the same number of
-  threads, each taking whole pages: a whole-dataset query with 8 threads took
-  0.41 s instead of 0.66-0.71 s with numpy's arrays (4 KiB pages, free
-  memory). Single-threaded extraction does not fill ahead.
+- Output arrays follow the same huge pages modes as the core, set by
+  `opentimspy.set_huge_pages("auto" | "on" | "off")` (or `True`/`False`) or
+  `OPENTIMS_HUGE_PAGES`; `opentimspy.huge_pages_mode()` reports it. By default
+  arrays are marked only for extraction on up to 4 threads (see Core). From 8
+  threads, marked arrays made threads race to fault the same huge pages (the
+  kernel zeroed 3.6 to 4.4 huge pages per page kept), and filling them before
+  extraction still left a whole-dataset query 30-70% slower than ordinary
+  pages; filling ahead, by as many threads each taking whole pages, is kept
+  for `"on"` and for kernels set to `enabled=always`.
 - The memory of output arrays of up to 32 MiB is kept when they are freed,
   up to 128 MiB in all, and reused by the next query, as malloc's heap did
   for numpy's arrays: repeated queries of a few to tens of MiB no longer

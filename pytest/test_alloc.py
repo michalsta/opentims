@@ -260,3 +260,68 @@ def test_arrays_usable_and_released():
     for a in arrays:
         a[...] = 3
         assert a.flags.writeable and np.all(a == 3)
+
+
+# --- modes (opentimspy.set_huge_pages; huge_page_plan in huge_pages.h) ---
+
+
+@pytest.fixture
+def restore_mode():
+    yield
+    opentimspy.set_huge_pages("auto")
+
+
+def test_mode_default_and_switching(restore_mode):
+    assert opentimspy.huge_pages_mode() == "auto"
+    for mode in ("on", "off", "auto", "ON", "Off"):
+        opentimspy.set_huge_pages(mode)
+        assert opentimspy.huge_pages_mode() == mode.lower()
+    opentimspy.set_huge_pages(True)
+    assert opentimspy.huge_pages_mode() == "on"
+    opentimspy.set_huge_pages(False)
+    assert opentimspy.huge_pages_mode() == "off"
+    with pytest.raises(ValueError):
+        opentimspy.set_huge_pages("sometimes")
+    assert opentimspy.huge_pages_mode() == "off"
+
+
+def test_off_plans_nothing(restore_mode):
+    opentimspy.set_huge_pages("off")
+    assert cpp.huge_page_budgets() == (0, 0)
+
+
+@pytest.mark.parametrize("threads", [1, 2, 4])
+def test_auto_marks_free_blocks_without_filling_for_few_threads(threads):
+    assert cpp.huge_page_plan_from("auto", "always [madvise] never", MADVISE, BUDDYINFO, threads) == (FREE, 0)
+
+
+@pytest.mark.parametrize("threads", [5, 8, 64])
+def test_auto_leaves_memory_alone_for_many_threads(threads):
+    assert cpp.huge_page_plan_from("auto", "always [madvise] never", MADVISE, BUDDYINFO, threads) == (0, 0)
+
+
+def test_on_marks_regardless_and_fills_for_many_threads():
+    assert cpp.huge_page_plan_from("on", "always [madvise] never", MADVISE, "", 1) == (UNLIMITED, 0)
+    assert cpp.huge_page_plan_from("on", "always [madvise] never", MADVISE, "", 8) == (UNLIMITED, UNLIMITED)
+
+
+@pytest.mark.parametrize("mode", ["auto", "on"])
+def test_always_fills_free_blocks_in_any_mode(mode):
+    assert cpp.huge_page_plan_from(mode, "[always] madvise never", MADVISE, BUDDYINFO, 8) == (0, FREE)
+
+
+@pytest.mark.parametrize("mode", ["auto", "on", "off"])
+def test_query_results_same_in_every_mode(mode, restore_mode):
+    import pathlib
+    path = pathlib.Path(__file__).parent / "test.d"
+    opentimspy.set_huge_pages("auto")
+    with opentimspy.OpenTIMS(path) as D:
+        ref = D.query(columns=("frame", "scan", "tof", "intensity"))
+    opentimspy.set_huge_pages(mode)
+    with opentimspy.OpenTIMS(path) as D:
+        got = D.query(columns=("frame", "scan", "tof", "intensity"))
+        n = len(ref["tof"])
+        own = {c: np.empty(n, dtype=np.uint32) for c in ("frame", "scan", "tof", "intensity")}
+        D.query(columns=own)
+    for c in ref:
+        assert np.array_equal(ref[c], got[c]) and np.array_equal(ref[c], own[c])

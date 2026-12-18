@@ -16,6 +16,7 @@
 #include <limits>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <system_error>
@@ -26,12 +27,10 @@
 #ifdef __linux__
 #include <sys/mman.h>
 #include <unistd.h>
-#ifndef MADV_POPULATE_WRITE
-#define MADV_POPULATE_WRITE 23 // Linux 5.14; older kernels refuse it with EINVAL
-#endif
 #endif
 #include "opentims_all.h"
 #include "simd_kernels.h"
+#include "huge_pages.h"
 
 namespace py = pybind11;
 using namespace pybind11::literals;
@@ -115,6 +114,10 @@ template<typename T> T* get_ptr(py::buffer& buf, const char* name, size_t min_si
 //   (populate_huge_pages): the 8-thread query then took 0.41 s, against 0.66-0.71
 //   with numpy's arrays and 0.74-0.76 with aligned ones not filled. With 4
 //   threads, which raced far less, it was 3% slower than without filling.
+//   Unmarked 4 KiB pages beat both from 8 threads, though, and marking without
+//   filling won up to 4: so by default (HugePagesMode::Auto) arrays are marked
+//   only for up to 4 threads and never filled; filling is left to
+//   HugePagesMode::On and to enabled=always (see huge_pages.h).
 // - Queries of a few to tens of MiB in a loop: a fresh mapping faults in every
 //   page each time, where numpy's arrays came from malloc's heap, mostly already
 //   backed. So mappings of up to 32 MiB (malloc's largest heap allocation, as
@@ -122,33 +125,10 @@ template<typename T> T* get_ptr(py::buffer& buf, const char* name, size_t min_si
 //   128 MiB in all, and reused (MappingCache). Extraction has written all of
 //   it, so it stays backed, and a mark on it makes no page fault again.
 
-// The size of a transparent huge page: 2 MiB on x86-64 and on arm64 with 4 KiB
-// pages, 32 MiB with 16 KiB pages (e.g. Asahi), 512 MiB with 64 KiB pages.
-static size_t huge_page_size()
-{
-#ifdef __linux__
-    static const size_t size = [] {
-        std::ifstream f("/sys/kernel/mm/transparent_hugepage/hpage_pmd_size");
-        size_t v = 0;
-        if(f >> v && v != 0 && (v & (v - 1)) == 0)
-            return v;
-        return size_t(2) << 20;
-    }();
-    return size;
-#else
-    return size_t(2) << 20;
-#endif
-}
-
-[[maybe_unused]] static size_t base_page_size()
-{
-#ifdef __linux__
-    const long v = sysconf(_SC_PAGESIZE);
-    return v > 0 ? static_cast<size_t>(v) : 4096;
-#else
-    return 4096;
-#endif
-}
+// huge_page_size(), huge_page_plan(), hint_huge_pages() and populate_huge_pages()
+// are in huge_pages.h, which also says which of the above pays at which thread
+// count (HugePagesMode); they are shared with the core, which applies them to callers' own
+// output buffers too (prepare_output_columns).
 
 #ifdef __linux__
 // Mappings of dead output arrays, kept for the next ones (see the top of this
@@ -277,183 +257,6 @@ struct OutputBlock
         delete b;
     }
 };
-
-// The value in brackets of a sysfs choice, e.g. "always [madvise] never".
-static std::string selected_choice(const std::string& text)
-{
-    const size_t open = text.find('[');
-    const size_t close = text.find(']', open);
-    if(open == std::string::npos || close == std::string::npos)
-        return std::string();
-    return text.substr(open + 1, close - open - 1);
-}
-
-// Bytes of free huge pages that may be taken without making anyone compact or
-// reclaim memory, from the contents of /proc/buddyinfo.
-static size_t free_huge_page_bytes(const std::string& buddyinfo, size_t page_size, size_t huge_size)
-{
-    // The buddy order of one huge page: 9 for 2 MiB over 4 KiB pages.
-    int huge_order = 0;
-    while((page_size << huge_order) < huge_size)
-        huge_order++;
-    // Free blocks of a huge page or more ("Node 0, zone Normal c0 c1 ... c10"),
-    // in every zone: on arm64 the DMA zone may hold all of RAM (Apple silicon
-    // under Asahi); on x86-64 it is 16 MiB, a few blocks at most.
-    size_t blocks = 0;
-    std::istringstream lines(buddyinfo);
-    std::string line;
-    while(std::getline(lines, line))
-    {
-        std::istringstream fields(line);
-        std::string node, node_id, zone_word, zone;
-        if(!(fields >> node >> node_id >> zone_word >> zone) || node != "Node" || zone_word != "zone")
-            continue;
-        size_t count;
-        for(int order = 0; fields >> count; order++)
-            if(order >= huge_order && order < huge_order + 20)
-                blocks += count << (order - huge_order);
-    }
-    // Leave a quarter, and at least 16 blocks, to everyone else.
-    const size_t spare = (std::max)(blocks / 4, size_t(16));
-    return blocks > spare ? (blocks - spare) * huge_size : 0;
-}
-
-// Two budgets, from the contents of /sys/kernel/mm/transparent_hugepage/{enabled,defrag}
-// and /proc/buddyinfo:
-// - mark: how many bytes of fresh memory may be marked MADV_HUGEPAGE without
-//   making page faults compact or reclaim memory;
-// - fill: how many bytes of fresh memory will be backed by huge pages, marked
-//   or not, from free ones: those are populated before extraction.
-struct HugePageBudgets
-{
-    size_t mark;
-    size_t fill;
-};
-
-static HugePageBudgets huge_page_budgets_from(const std::string& enabled, const std::string& defrag, const std::string& buddyinfo,
-                                              size_t page_size, size_t huge_size)
-{
-    if(page_size == 0 || huge_size < page_size || (page_size & (page_size - 1)) != 0 || (huge_size & (huge_size - 1)) != 0)
-        return {0, 0};
-    // Only with 4 KiB base pages: see the top of this section.
-    if(page_size != 4096)
-        return {0, 0};
-    const std::string thp = selected_choice(enabled);
-    // always: unmarked memory gets huge pages anyway, and marking it would let
-    // faults compact (defrag=madvise); as far as free ones reach, fill it.
-    if(thp == "always")
-        return {0, free_huge_page_bytes(buddyinfo, page_size, huge_size)};
-    // never, or unknown: the mark does nothing.
-    if(thp != "madvise")
-        return {0, 0};
-    const std::string mode = selected_choice(defrag);
-    if(mode == "defer" || mode == "never") // faults never compact here
-        return {std::numeric_limits<size_t>::max(), free_huge_page_bytes(buddyinfo, page_size, huge_size)};
-    if(mode != "madvise" && mode != "defer+madvise" && mode != "always")
-        return {0, 0};
-    const size_t free_bytes = free_huge_page_bytes(buddyinfo, page_size, huge_size);
-    return {free_bytes, free_bytes};
-}
-
-static HugePageBudgets huge_page_budgets()
-{
-#ifdef __linux__
-    auto slurp = [](const char* path) {
-        std::ifstream f(path);
-        std::ostringstream ss;
-        ss << f.rdbuf();
-        return ss.str();
-    };
-    return huge_page_budgets_from(slurp("/sys/kernel/mm/transparent_hugepage/enabled"),
-                                  slurp("/sys/kernel/mm/transparent_hugepage/defrag"),
-                                  slurp("/proc/buddyinfo"),
-                                  base_page_size(), huge_page_size());
-#else
-    return {0, 0};
-#endif
-}
-
-#ifdef __linux__
-// The whole huge pages of [data, data + nbytes), from the first, up to budget bytes.
-static std::pair<uintptr_t, size_t> huge_page_span(void* data, size_t nbytes, size_t budget)
-{
-    const size_t hp = huge_page_size();
-    const uintptr_t begin = (reinterpret_cast<uintptr_t>(data) + hp - 1) & ~(hp - 1);
-    const uintptr_t end = (reinterpret_cast<uintptr_t>(data) + nbytes) & ~(hp - 1);
-    if(end <= begin)
-        return {begin, 0};
-    return {begin, (std::min)(size_t(end - begin), budget & ~(hp - 1))};
-}
-#endif
-
-// Mark the whole huge pages of [data, data + nbytes), from the first and up to
-// budget bytes, MADV_HUGEPAGE. Returns the number of bytes marked.
-static size_t hint_huge_pages([[maybe_unused]] void* data, [[maybe_unused]] size_t nbytes, [[maybe_unused]] size_t budget)
-{
-#ifdef __linux__
-    const auto [begin, len] = huge_page_span(data, nbytes, budget);
-    if(len == 0 || madvise(reinterpret_cast<void*>(begin), len, MADV_HUGEPAGE) != 0)
-        return 0;
-    return len;
-#else
-    return 0;
-#endif
-}
-
-// Back the whole huge pages of [data, data + nbytes), from the first and up to
-// budget bytes, now, with up to max_threads threads, each taking whole huge
-// pages, so that no two of them fault on the same one (see the top of this
-// section). Returns the number of bytes populated.
-static size_t populate_huge_pages([[maybe_unused]] void* data, [[maybe_unused]] size_t nbytes,
-                                  [[maybe_unused]] size_t budget, [[maybe_unused]] size_t max_threads)
-{
-#ifdef __linux__
-    const size_t hp = huge_page_size();
-    const auto [begin, len] = huge_page_span(data, nbytes, budget);
-    if(len == 0)
-        return 0;
-    auto populate = [hp](uintptr_t from, size_t bytes) {
-        if(madvise(reinterpret_cast<void*>(from), bytes, MADV_POPULATE_WRITE) == 0)
-            return;
-        if(errno != EINVAL) // e.g. out of memory: leave the rest to page faults
-            return;
-        // Before Linux 5.14: a write to every huge page faults it in whole.
-        for(uintptr_t p = from; p < from + bytes; p += hp)
-            *reinterpret_cast<volatile char*>(p) = 0;
-    };
-    // At least 32 MiB a thread, so that starting threads costs little next to filling.
-    const size_t pages = len / hp;
-    const size_t min_pages = (std::max)(size_t(1), (size_t(32) << 20) / hp);
-    const size_t n_threads = (std::max)(size_t(1), (std::min)(max_threads, pages / min_pages));
-    std::vector<std::thread> threads;
-    size_t first = 0;
-    for(size_t ii = 0; ii < n_threads; ii++)
-    {
-        const size_t last = pages * (ii + 1) / n_threads;
-        const uintptr_t from = begin + first * hp;
-        const size_t bytes = (last - first) * hp;
-        first = last;
-        if(ii + 1 < n_threads)
-        {
-            try
-            {
-                threads.emplace_back(populate, from, bytes);
-                continue;
-            }
-            catch(const std::system_error&)
-            {
-                // no thread to be had: do it here
-            }
-        }
-        populate(from, bytes);
-    }
-    for(auto& t : threads)
-        t.join();
-    return len;
-#else
-    return 0;
-#endif
-}
 
 template<typename T>
 std::unique_ptr<T*[]> extract_ptrs(std::vector<py::array_t<T> >& V, size_t size)
@@ -604,13 +407,16 @@ PYBIND11_MODULE(opentimspy_cpp, m) {
             })
         .def("no_peaks_in_slice", &TimsDataHandle::no_peaks_in_slice)
         .def("extract_frames",
-            [](TimsDataHandle& dh, const input_array<uint32_t>& frames, py::buffer& result_b)
+            [](TimsDataHandle& dh, const input_array<uint32_t>& frames, py::buffer& result_b, bool huge_pages)
             {
                 const size_t n = dh.no_peaks_in_frames(frames.data(), frames.size());
+                std::optional<ScopedNoOutputHugePages> no_huge_pages;
+                if(!huge_pages)
+                    no_huge_pages.emplace();
                 dh.extract_frames(frames.data(),
                                   frames.size(),
                                   get_ptr<uint32_t>(result_b, "result", 4 * n, false, true));
-            })
+            }, py::arg("frames"), py::arg("result"), py::arg("huge_pages") = true)
         .def("extract_frames",
             [](
                 TimsDataHandle& dh,
@@ -621,9 +427,13 @@ PYBIND11_MODULE(opentimspy_cpp, m) {
                 py::buffer& intensities,
                 py::buffer& mzs,
                 py::buffer& inv_ion_mobilities,
-                py::buffer& retention_times)
+                py::buffer& retention_times,
+                bool huge_pages)
                 {
                     const size_t n = dh.no_peaks_in_frames(frames.data(), frames.size());
+                    std::optional<ScopedNoOutputHugePages> no_huge_pages;
+                    if(!huge_pages)
+                        no_huge_pages.emplace();
                     dh.extract_frames(
                         frames.data(),
                         frames.size(),
@@ -643,14 +453,18 @@ PYBIND11_MODULE(opentimspy_cpp, m) {
             py::arg("intensity"),
             py::arg("mz"),
             py::arg("inv_ion_mobility"),
-            py::arg("retention_time")
+            py::arg("retention_time"),
+            py::arg("huge_pages") = true
         )
         .def("extract_frames_slice",
-            [](TimsDataHandle& dh, size_t start, size_t end, size_t step, py::buffer& result_b)
+            [](TimsDataHandle& dh, size_t start, size_t end, size_t step, py::buffer& result_b, bool huge_pages)
             {
                 const size_t n = dh.no_peaks_in_slice(start, end, step);
+                std::optional<ScopedNoOutputHugePages> no_huge_pages;
+                if(!huge_pages)
+                    no_huge_pages.emplace();
                 dh.extract_frames_slice(start, end, step, get_ptr<uint32_t>(result_b, "result", 4 * n, false, true));
-            })
+            }, py::arg("start"), py::arg("end"), py::arg("step"), py::arg("result"), py::arg("huge_pages") = true)
         .def("extract_frames_slice",
             [](
             TimsDataHandle& dh,
@@ -663,9 +477,13 @@ PYBIND11_MODULE(opentimspy_cpp, m) {
             py::buffer& intensities,
             py::buffer& mzs,
             py::buffer& inv_ion_mobilities,
-            py::buffer& retention_times)
+            py::buffer& retention_times,
+            bool huge_pages)
             {
             const size_t n = dh.no_peaks_in_slice(start, end, step);
+            std::optional<ScopedNoOutputHugePages> no_huge_pages;
+            if(!huge_pages)
+                no_huge_pages.emplace();
             dh.extract_frames_slice(
                 start,
                 end,
@@ -688,7 +506,8 @@ PYBIND11_MODULE(opentimspy_cpp, m) {
             py::arg("intensity"),
             py::arg("mz"),
             py::arg("inv_ion_mobility"),
-            py::arg("retention_time")
+            py::arg("retention_time"),
+            py::arg("huge_pages") = true
         )
         .def("sum_intensity_in_tof_ranges",
             [](
@@ -788,7 +607,7 @@ PYBIND11_MODULE(opentimspy_cpp, m) {
 
     // An uninitialised 1D array, like np.empty, but not from numpy's allocator,
     // how many of its bytes were marked for transparent huge pages, and how many
-    // were populated with them: see huge_page_budgets() above. A reused mapping
+    // were populated with them: see huge_page_plan() in huge_pages.h. A reused mapping
     // takes neither budget.
     m.def("empty_array", [](size_t n, const py::dtype& dt, size_t hint_budget, size_t fill_budget)
                                 {
@@ -796,7 +615,9 @@ PYBIND11_MODULE(opentimspy_cpp, m) {
                                     if(itemsize != 0 && n > std::numeric_limits<size_t>::max() / itemsize)
                                         throw std::bad_alloc();
                                     const size_t nbytes = n * itemsize;
-                                    const size_t threads = ThreadingManager::get_instance().get_no_opentims_threads();
+                                    // Planned, not current: between extractions a Bruker threading manager
+                                    // says 1 thread (see get_no_opentims_threads_planned()).
+                                    const size_t threads = ThreadingManager::get_instance().get_no_opentims_threads_planned();
                                     OutputBlock* block;
                                     size_t hinted = 0, filled = 0;
                                     {
@@ -819,7 +640,19 @@ PYBIND11_MODULE(opentimspy_cpp, m) {
                                     return py::make_tuple(py::array(dt, {static_cast<py::ssize_t>(n)}, {static_cast<py::ssize_t>(itemsize)}, block->data, owner),
                                                           hinted, filled);
                                 }, py::arg("n"), py::arg("dtype"), py::arg("hint_budget") = 0, py::arg("fill_budget") = 0);
-    m.def("huge_page_budgets", []() { const auto b = huge_page_budgets(); return py::make_tuple(b.mark, b.fill); });
+    // The (mark, fill) plan for an extraction now, in the current mode and with
+    // the current number of threads (huge_page_plan()).
+    m.def("huge_page_budgets", []() {
+        const auto b = huge_page_plan(ThreadingManager::get_instance().get_no_opentims_threads_planned());
+        return py::make_tuple(b.mark, b.fill); });
+    m.def("huge_page_plan_from", [](const std::string& mode, const std::string& enabled, const std::string& defrag,
+                                    const std::string& buddyinfo, size_t threads, size_t page_size, size_t huge_size)
+                                 {
+                                     const auto b = huge_page_plan_from(parse_huge_pages_mode(mode, HugePagesMode::Auto),
+                                                                        enabled, defrag, buddyinfo, threads, page_size, huge_size);
+                                     return py::make_tuple(b.mark, b.fill);
+                                 }, py::arg("mode"), py::arg("enabled"), py::arg("defrag"), py::arg("buddyinfo"), py::arg("threads"),
+          py::arg("page_size") = 4096, py::arg("huge_size") = size_t(2) << 20);
     m.def("huge_page_budgets_from", [](const std::string& enabled, const std::string& defrag, const std::string& buddyinfo,
                                        size_t page_size, size_t huge_size)
                                     {
@@ -837,6 +670,14 @@ PYBIND11_MODULE(opentimspy_cpp, m) {
 #endif
                                 });
     m.def("huge_page_size", []() { return huge_page_size(); });
+    m.def("set_huge_pages_mode", [](const std::string& mode)
+                                 {
+                                     // Valid names parse the same whatever the fallback.
+                                     if(parse_huge_pages_mode(mode, HugePagesMode::Off) != parse_huge_pages_mode(mode, HugePagesMode::On))
+                                         throw py::value_error("huge pages mode must be 'auto', 'on' or 'off', not '" + mode + "'");
+                                     set_huge_pages_mode(parse_huge_pages_mode(mode, HugePagesMode::Auto));
+                                 }, py::arg("mode"));
+    m.def("huge_pages_mode", []() { return std::string(huge_pages_mode_name(huge_pages_mode())); });
 
     m.def("setup_bruker_so", [](const std::string& path)
                                 {

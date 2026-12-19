@@ -251,3 +251,24 @@ def test_empty_helper_frees_memory():
         del A
     grown = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * scale - before
     assert grown < 512 << 20, f"peak RSS grew by {grown >> 20} MiB: freed memory is not returned"
+
+
+def test_simd_levels_give_identical_results():
+    import opentimspy
+    levels = opentimspy.simd_levels_available()
+    assert levels[0] == "baseline"
+    saved = opentimspy.simd_level()[0]
+    try:
+        results = {}
+        for level in levels:
+            assert opentimspy.set_simd_level(level)
+            assert opentimspy.simd_level()[0] == level
+            with OpenTIMS(data_path) as D:
+                X = D.query(D.frames["Id"], columns=("frame", "scan", "tof", "intensity"))
+            results[level] = X
+        for level in levels[1:]:
+            for col in ("frame", "scan", "tof", "intensity"):
+                assert np.array_equal(results[level][col], results["baseline"][col]), (level, col)
+        assert not opentimspy.set_simd_level("no-such-level")
+    finally:
+        opentimspy.set_simd_level(saved)

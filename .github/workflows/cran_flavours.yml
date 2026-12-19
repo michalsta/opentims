@@ -6,12 +6,23 @@ name: CRAN flavours
 #   published recipe by .github/scripts/fedora_clang_check.sh (libc++);
 # - R-hub's images (https://github.com/r-hub/containers) for fedora-gcc,
 #   debian-clang and the sanitizer and valgrind checks.
-# Slow, so it runs weekly, on release (publish.yml calls it), by hand, and
-# when this workflow or its script changes.
+# Slow, so it runs on pull requests that touch what the R package builds,
+# weekly (only if the commit changed since the last scheduled run, or was
+# last checked 28 days ago or more), on release
+# (publish.yml calls it), by hand, and when this workflow or its script
+# changes.
 
 on:
   push:
     paths:
+      - '.github/workflows/cran_flavours.yml'
+      - '.github/scripts/fedora_clang_check.sh'
+  pull_request:
+    paths:
+      - 'src/opentimsr/**'
+      - 'src/opentims\+\+/**'
+      - 'pytest/test.d/**'
+      - 'CHANGELOG.md'
       - '.github/workflows/cran_flavours.yml'
       - '.github/scripts/fedora_clang_check.sh'
   schedule:
@@ -25,10 +36,66 @@ on:
         default: ''
 
 jobs:
+  changed:
+    # A scheduled run checks only if the commit differs from the last
+    # scheduled run that completed (succeeded or failed), or if no scheduled
+    # run has actually checked it (its build job ran) in the last 28 days, so
+    # that changes on CRAN's side (R-devel, compilers, R-hub images) still
+    # surface. Every other trigger always checks. No permissions are declared,
+    # so that publish.yml can call this workflow whatever it grants: the runs
+    # are read with the token if it may, else anonymously (the repository is
+    # public), and if neither works the checks run.
+    name: Changed since the last scheduled run
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.check.outputs.run }}
+    steps:
+      - id: check
+        env:
+          EVENT: ${{ github.event_name }}
+          TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.run_id }}
+          SHA: ${{ github.sha }}
+          MAX_AGE_DAYS: 28
+        run: |
+          decide() { echo "$2"; echo "run=$1" >> "$GITHUB_OUTPUT"; exit 0; }
+          [ "$EVENT" = schedule ] || decide true "Not a scheduled run: checking."
+          api() {
+            for auth in "Authorization: Bearer $TOKEN" ""; do
+              curl -fsSL ${auth:+-H "$auth"} -H "Accept: application/vnd.github+json" \
+                "https://api.github.com/repos/$GITHUB_REPOSITORY/$1" && return 0
+            done
+            return 1
+          }
+          runs=$(api "actions/workflows/cran_flavours.yml/runs?event=schedule&status=completed&per_page=30") ||
+            decide true "Could not read the earlier runs: checking."
+          # Earlier completed scheduled runs, newest first: id, commit, start.
+          prev=$(printf '%s' "$runs" | jq -r --arg id "$RUN_ID" '.workflow_runs[]
+            | select(.id != ($id | tonumber) and (.conclusion == "success" or .conclusion == "failure"))
+            | "\(.id) \(.head_sha) \(.run_started_at)"')
+          last_sha=$(printf '%s\n' "$prev" | awk 'NR == 1 { print $2 }')
+          [ "$last_sha" = "$SHA" ] ||
+            decide true "Last scheduled run: ${last_sha:-none}; this commit: $SHA. Checking."
+          # The same commit: when did a scheduled run last check it for real?
+          while read -r id sha started; do
+            [ "$sha" = "$SHA" ] || break
+            jobs=$(api "actions/runs/$id/jobs") || decide true "Could not read run $id's jobs: checking."
+            ran=$(printf '%s' "$jobs" | jq '[.jobs[] | select(.name == "Build source tarball" and .conclusion != "skipped")] | length')
+            if [ "$ran" -gt 0 ]; then
+              age=$(( ($(date +%s) - $(date -d "$started" +%s)) / 86400 ))
+              [ "$age" -lt "$MAX_AGE_DAYS" ] ||
+                decide true "Unchanged, but last checked $age days ago (run $id): checking."
+              decide false "Unchanged since run $id, which checked it $age days ago: skipping the checks."
+            fi
+          done <<< "$prev"
+          decide true "No earlier scheduled run checked this commit: checking."
+
   build:
     # Same as in r_check.yml; a separate artifact name, since publish.yml runs
     # both workflows and collects opentimsr-* artifacts for the release.
     name: Build source tarball
+    needs: changed
+    if: needs.changed.outputs.run == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5

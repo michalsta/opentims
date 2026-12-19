@@ -32,7 +32,39 @@ set(OPENTIMS_CPP_SOURCES
     "${OPENTIMS_SRC_DIR}/so_manager.cpp"
     "${OPENTIMS_SRC_DIR}/thread_mgr.cpp"
     "${OPENTIMS_SRC_DIR}/sqlite_helper.cpp"
+    "${OPENTIMS_SRC_DIR}/simd_dispatch.cpp"
 )
+
+# Runtime SIMD dispatch for the frame decoder (see src/opentims++/simd_kernels.h).
+# On x86 with GCC or Clang, the decode kernels are compiled once per level, each
+# in its own translation unit with that level's flags, and chosen at run time.
+# Elsewhere (MSVC, non-x86, or with this off) they are compiled once, at the
+# build's own flags. Off is worth it only for a build that targets exactly the
+# machine running it (-march=native).
+option(OPENTIMS_SIMD_DISPATCH "Build the decoder for several x86 SIMD levels and choose at run time" ON)
+set(OPENTIMS_SIMD_LEVEL_FLAGS_v2 -msse4.2 -mpopcnt)
+set(OPENTIMS_SIMD_LEVEL_FLAGS_v3 -mavx2 -mfma)
+set(OPENTIMS_SIMD_LEVEL_FLAGS_v4 -mavx512f -mavx512bw -mavx512dq -mavx512vl)
+
+# Add the level sources to a target that compiles OPENTIMS_CPP_SOURCES. Call it
+# from the directory that defines the target: source file properties are per
+# directory (and CMake 3.15 has no TARGET_DIRECTORY).
+function(opentims_add_simd_levels _target)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
+        # Every level must give the same bits: no fused multiply-adds.
+        set_source_files_properties("${OPENTIMS_SRC_DIR}/simd_dispatch.cpp" PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
+    endif()
+    if(NOT OPENTIMS_SIMD_DISPATCH OR NOT CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|AppleClang"
+       OR NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|i[3-6]86)$" OR CMAKE_OSX_ARCHITECTURES MATCHES "arm64")
+        return()
+    endif()
+    foreach(_level v2 v3 v4)
+        set(_src "${OPENTIMS_SRC_DIR}/simd_kernels_${_level}.cpp")
+        target_sources(${_target} PRIVATE "${_src}")
+        set_source_files_properties("${_src}" PROPERTIES COMPILE_OPTIONS "${OPENTIMS_SIMD_LEVEL_FLAGS_${_level}};-ffp-contract=off")
+    endforeach()
+    target_compile_definitions(${_target} PRIVATE OPENTIMS_SIMD_DISPATCH)
+endfunction()
 
 # Apply standard compile options to a target.
 #
@@ -88,6 +120,7 @@ if(OPENTIMS_BUILD_LIB)
     include(GNUInstallDirs)
 
     add_library(opentims_cpp ${OPENTIMS_CPP_SOURCES})
+    opentims_add_simd_levels(opentims_cpp)
     target_include_directories(opentims_cpp PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>
         $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
@@ -224,6 +257,7 @@ if(OPENTIMS_BUILD_PYTHON)
             src/opentims++/opentims_pybind11.cpp
             ${OPENTIMS_CPP_SOURCES}
         )
+        opentims_add_simd_levels(opentimspy_cpp)
         # Python wheels: always use the bundled zstd decoder rather than system
         # libzstd.  System shared libzstd on macOS CI runners is typically a fat
         # universal binary (arm64 + x86_64); delocate-wheel --require-archs arm64

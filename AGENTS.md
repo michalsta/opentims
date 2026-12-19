@@ -62,7 +62,10 @@ them:
   `opentims_all.cpp`, and adding an R shim (plus `.Rbuildignore` if R should not
   ship it).
 - Bundled third-party code — do not edit: `zstd/`, `sqlite/`, `mio.hpp`
-  (and R's `mio.h`).
+  (and R's `mio.h`). One deliberate exception: `zstd/zstddeclib.c` (v1.6.0)
+  has a rewritten end of the 4X1 Huffman loop
+  (`HUF_4X1_DECODE_LAST_AND_RELOAD`, marked "OpenTIMS"); a zstd update must
+  carry it over.
 
 ## Changelog
 
@@ -173,6 +176,11 @@ cmake --build build-tests && ctest --test-dir build-tests --output-on-failure -j
 
 ## CI
 
+The C++ and Python suites run on every pull request and on pushes to
+`master`, `main`, `devel`, `tests` and `ci-test`; `r_check.yml` on pushes and
+pull requests that touch what the R package builds, `cran_flavours.yml` on
+such pull requests.
+
 - `run_tests.yml` — pytest on Linux x86/ARM, Windows x86/ARM, macOS Intel/ARM,
   Python 3.10–3.14, plus a clang job on Linux; also runs with the Bruker bridge on
   Linux/Windows.
@@ -190,7 +198,9 @@ cmake --build build-tests && ctest --test-dir build-tests --output-on-failure -j
   each OS with R release, all with `error_on = "warning"`. Warnings fail the
   job.
 - `cran_flavours.yml` — `--as-cran` on Linux setups mirroring CRAN's r-devel
-  machines, weekly and on release: fedora-clang rebuilt from CRAN's published
+  machines, weekly (only if the commit changed since the last scheduled run
+  or was last checked 28 or more days ago; the `changed` job decides) and on
+  release: fedora-clang rebuilt from CRAN's published
   recipe (LLVM release + libc++, R-devel from source;
   `.github/scripts/fedora_clang_check.sh`, runnable in a fresh `fedora:44`
   container), and R-hub images for fedora-gcc, debian-clang, gcc/clang

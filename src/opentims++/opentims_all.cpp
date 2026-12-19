@@ -7,6 +7,7 @@
 
 #include "opentims_all.h"
 #include "opentims.cpp"
+#include "simd_dispatch.cpp"
 #include "scan2inv_ion_mobility_converter.cpp"
 #include "tof2mz_converter.cpp"
 #include "converters.cpp"

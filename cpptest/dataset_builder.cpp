@@ -259,20 +259,26 @@ void Columns::resize(size_t n)
 
 uint32_t corrected_intensity(uint32_t raw, double accumulation_time)
 {
-    return static_cast<uint32_t>(static_cast<double>(raw) * (100.0 / accumulation_time) + 0.5);
+    // volatile: no fused multiply-add, as the library (see expected_mz).
+    volatile double product = static_cast<double>(raw) * (100.0 / accumulation_time);
+    return static_cast<uint32_t>(product + 0.5);
 }
 
 double expected_mz(uint32_t tof)
 {
     const double intercept = std::sqrt(kMzMin);
     const double slope = (std::sqrt(kMzMax) - std::sqrt(kMzMin)) / static_cast<double>(kTofMax);
-    const double v = intercept + slope * static_cast<double>(tof);
+    // volatile: no fused multiply-add (as the library's m/z kernels), whatever
+    // flags this file is built with.
+    volatile double product = slope * static_cast<double>(tof);
+    const double v = intercept + product;
     return v * v;
 }
 
 double expected_inv_ion_mobility(uint32_t scan, uint32_t max_num_scans)
 {
-    return kImMax + (kImMin - kImMax) / static_cast<double>(max_num_scans) * static_cast<double>(scan);
+    volatile double product = (kImMin - kImMax) / static_cast<double>(max_num_scans) * static_cast<double>(scan);
+    return kImMax + product;
 }
 
 Columns expected_columns(const DatasetSpec& spec, const std::vector<uint32_t>& ids)

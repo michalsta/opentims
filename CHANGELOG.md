@@ -28,17 +28,58 @@ Each release's section becomes the notes of its GitHub release, and
   buffer; values are exactly the extracted ones, intensities corrected.
   Frame decoding is now built on it, so the decompressed layout is read in
   one place.
-- `TimsDataHandle::for_each_frame(ids, n, visit)` runs a function on many
-  frames on the opentims worker threads, each with its own decompression
-  buffer and zstd context. Threads take frames in the order given, so sorted
-  ids read `analysis.tdf_bin` nearly sequentially. Parallel extraction uses
-  the same machinery.
+- `TimsDataHandle::for_each_frame(ids, n, visit, before_visiting)` runs a
+  function on many frames on the opentims worker threads, each with its own
+  decompression buffer and zstd context. Threads take frames in the order
+  given, so sorted ids read `analysis.tdf_bin` nearly sequentially. `visit` is
+  told which worker runs it, and the optional `before_visiting` how many there
+  are, so that per-thread scratch memory can live in a vector rather than in
+  a `thread_local`, which crashes MinGW builds (R's on Windows) when the
+  threads exit. Parallel extraction uses the same machinery.
 - `TimsDataHandle::sum_intensity_in_tof_ranges` sums intensities, per frame,
   over per-scan TOF ranges (several regions in one pass), both over all peaks
-  and over peaks at or above an intensity threshold.
+  and over peaks at or above an intensity threshold. A region's peaks in a scan
+  are found by a branchless binary search, so the cost hardly grows with the
+  number of regions, and narrow regions' peaks are summed directly.
 - Reading frames is faster in x86 builds made with GCC: the intensity
   correction no longer calls libm's `fmax` and `fmin` for every peak. The
   values read are unchanged.
+- Faster extraction. Frames are decoded in L1-sized chunks with vector
+  kernels written in intrinsics for x86 (SSE2 to AVX-512) and AArch64, so
+  speed no longer depends on what a compiler's auto-vectoriser makes of a
+  loop: byte-plane un-shuffling, TOF running sums, the intensity correction
+  (without its clamps whenever the factor and the chunk's largest value
+  cannot reach them; on AArch64 by saturating conversions, clamps included)
+  and the open-source TOF to m/z conversion. On x86 with GCC or Clang the
+  kernels are also built for x86-64-v2, v3 and v4, and the
+  best level the CPU supports is picked at run time
+  (`OPENTIMS_SIMD_LEVEL=baseline`, `v2`, `v3` or `v4` forces one). With the
+  open-source converters (or Bruker's with lookup tables), m/z is converted
+  while each chunk is still in cache, 1/K0 once per scan rather than per
+  peak, and every column is written once. Every level gives the same values.
+- Results are now the same bits on every platform and build: no multiply is
+  fused with the following add into an FMA (on ARM, or x86 built with FMA,
+  compilers used to fuse some of them, depending on flags and build path), in
+  the open-source m/z and 1/K0 converters or in the intensity correction.
+  Before, ARM's m/z and 1/K0 differed from x86's by about an ULP and, very
+  rarely, an intensity by one. Fusing would gain under 1% (measured on Alder
+  Lake, Tiger Lake and M1). The converters' double-input calls are now
+  vectorised too.
+- The bundled zstd decoder (Python wheels, and C++ builds without a system
+  zstd) reads Huffman-coded literals faster: its loop takes the bit count
+  for the next input bytes before the last symbol's shift rather than after
+  it, a shorter dependency chain. Decoding frames is about 6% faster with
+  GCC builds on Alder Lake and Tiger Lake, within 1% of zstd's x86 assembly,
+  which the bundled decoder still leaves out. Clang builds and ARM gain
+  under 1%. The R package uses the system zstd as before.
+- Large extractions (48 MiB of output or more, `OPENTIMS_STREAM_MIN_BYTES`
+  overrides) into memory written before write their columns with stores
+  that bypass the caches, as on x86 an ordinary store first reads the line
+  it overwrites; not into fresh memory, where that loses, nor on Windows
+  yet. Extracting all columns of a whole dataset is about 2x faster on 6-8
+  threads (Alder Lake, Tiger Lake), 15-25% faster single-threaded.
+- Threaded extraction no longer zeroes a buffer for the largest frame per
+  thread and call.
 - On Linux, `extract_frames` and `extract_frames_slice` give callers' own
   output columns of 32 MiB or more transparent huge pages, where the kernel
   hands them out on request (`enabled=madvise`, the common default) and has
@@ -53,6 +94,9 @@ Each release's section becomes the notes of its GitHub release, and
 
 ### Python
 
+- `opentimspy.simd_level()`, `simd_levels_available()` and
+  `set_simd_level(name)` report and choose the decoder's instruction set
+  level.
 - Requires Python 3.10 or later: Python 3.9, past its end of life since
   October 2025, is no longer supported or tested. (Wheels for it were
   already not built.)
@@ -87,6 +131,12 @@ Each release's section becomes the notes of its GitHub release, and
   for numpy's arrays: repeated queries of a few to tens of MiB no longer
   fault in their output memory every time. `opentimspy_cpp.release_kept_memory()`
   returns it to the system.
+
+### R
+
+- Indexing an `OpenTIMS` object (`D[frames]`) converts the frames to doubles
+  on the worker threads, frame by frame: 1.4x faster on one thread, 2-3x on
+  several.
 
 ## 1.2.3 (2026-11-03)
 

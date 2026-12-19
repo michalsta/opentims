@@ -140,12 +140,14 @@ set(OPENTIMS_TEST_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/test_threading.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/test_repeated_frames.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/test_peak_visitor.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/test_simd.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/test_huge_pages.cpp"
 )
 
 # Core sources + test support, for one sqlite backend.
 function(opentims_test_target _name _sqlite_static)
     target_sources(${_name} PRIVATE ${OPENTIMS_CPP_SOURCES} ${OPENTIMS_TEST_SUPPORT})
+    opentims_add_simd_levels(${_name})
     opentims_compile_options(${_name})
     target_include_directories(${_name} PRIVATE "${OPENTIMS_SRC_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}")
     target_compile_definitions(${_name} PRIVATE "OPENTIMS_TEST_D=\"${PROJECT_SOURCE_DIR}/pytest/test.d\"")

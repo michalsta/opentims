@@ -345,6 +345,10 @@ jobs:
           echo "$prefix/bin" >> "$GITHUB_PATH"
           echo "PKG_CONFIG_PATH=$prefix/lib/pkgconfig:/usr/lib/pkgconfig" >> "$GITHUB_ENV"
 
+      # --as-cran warns without it; the Intel image lacks it (arm64 has it).
+      - name: checkbashisms
+        run: command -v checkbashisms || brew install checkbashisms
+
       - name: Check tarball
         shell: Rscript {0}
         run: |

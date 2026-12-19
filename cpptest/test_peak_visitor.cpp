@@ -179,7 +179,10 @@ TEST(ForEachFrame, WorkersAreNumberedAndCountedFirst)
     TimsDataHandle h(tmp.path().string());
     std::vector<uint32_t> ids = all_ids(spec);
     for(int rep = 0; rep < 3; rep++)
-        ids.insert(ids.end(), ids.begin(), ids.end());
+    {
+        const std::vector<uint32_t> copy(ids);   // inserting a vector's own range into it is undefined
+        ids.insert(ids.end(), copy.begin(), copy.end());
+    }
     for(size_t n_threads : {1, 2, 8})
     {
         ThreadingManager::get_instance().set_num_threads(n_threads);

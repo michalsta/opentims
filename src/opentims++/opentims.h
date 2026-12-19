@@ -661,14 +661,16 @@ public:
     };
 
 private:
-    // Calls visit(k, frame, buffer, ctx) for k in [0, no_indexes) on n_threads threads,
-    // handing frames out in the order given; each thread owns a decompression buffer of
-    // decomp_buffer_size bytes and a zstd context. The first exception is rethrown on
-    // the calling thread once all threads have stopped.
+    // Calls visit(k, worker, frame, buffer, ctx) for k in [0, no_indexes) on n_threads
+    // threads, handing frames out in the order given; each thread owns a decompression
+    // buffer of decomp_buffer_size bytes and a zstd context. worker numbers the threads
+    // from 0; before_visiting, if given, is first called once with their number. The
+    // first exception is rethrown on the calling thread once all threads have stopped.
     void run_on_frames(const uint32_t* indexes,
                        size_t no_indexes,
                        size_t n_threads,
-                       const std::function<void(size_t, const TimsFrame&, char*, ZSTD_DCtx*)>& visit);
+                       const std::function<void(size_t, size_t, const TimsFrame&, char*, ZSTD_DCtx*)>& visit,
+                       const std::function<void(size_t)>& before_visiting = nullptr);
 
     // As the public decode_frames(), calling before_decoding(n_threads) once the
     // number of decoding threads is settled, before any output is written.
@@ -715,13 +717,19 @@ public:
 
     //! Call a function on each of the given frames, in parallel.
     /**
-     * Calls visit(k, frame, decompression_buffer, decomp_ctx) once for every k in
-     * [0, no_indexes), where frame is the frame with id indexes[k]. Runs on the opentims
-     * worker threads (see set_num_threads()), which take frames in the order given, so
-     * frames sorted by id are read from analysis.tdf_bin nearly sequentially. Frame ids
-     * may repeat. Each thread owns its decompression buffer (large enough for any frame
-     * of this dataset) and zstd context, to pass on to TimsFrame::for_each_peak() or
-     * TimsFrame::save_to_buffs().
+     * Calls visit(k, worker, frame, decompression_buffer, decomp_ctx) once for every k
+     * in [0, no_indexes), where frame is the frame with id indexes[k]. Runs on the
+     * opentims worker threads (see set_num_threads()), which take frames in the order
+     * given, so frames sorted by id are read from analysis.tdf_bin nearly sequentially.
+     * Frame ids may repeat. Each thread owns its decompression buffer (large enough for
+     * any frame of this dataset) and zstd context, to pass on to
+     * TimsFrame::for_each_peak() or TimsFrame::save_to_buffs().
+     *
+     * worker, in [0, n_workers), says which thread runs the call: per-thread scratch
+     * memory belongs in a vector indexed by it. before_visiting(n_workers), if given,
+     * is called once on the calling thread before any visit, to size such vectors. (A
+     * thread_local with a destructor would do instead, but it crashes MinGW builds,
+     * R's on Windows among them, when the worker threads exit.)
      *
      * visit runs concurrently: it must be thread-safe, and should not call the m/z or
      * 1/K0 converters. If it throws, the remaining frames are skipped and the first
@@ -731,7 +739,8 @@ public:
      */
     void for_each_frame(const uint32_t* indexes,
                         size_t no_indexes,
-                        const std::function<void(size_t, const TimsFrame&, char*, ZSTD_DCtx*)>& visit);
+                        const std::function<void(size_t, size_t, const TimsFrame&, char*, ZSTD_DCtx*)>& visit,
+                        const std::function<void(size_t)>& before_visiting = nullptr);
 
     //! Sum peak intensities within per-scan TOF ranges, frame by frame, in parallel.
     /**

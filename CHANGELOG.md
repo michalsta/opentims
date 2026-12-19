@@ -28,11 +28,14 @@ Each release's section becomes the notes of its GitHub release, and
   buffer; values are exactly the extracted ones, intensities corrected.
   Frame decoding is now built on it, so the decompressed layout is read in
   one place.
-- `TimsDataHandle::for_each_frame(ids, n, visit)` runs a function on many
-  frames on the opentims worker threads, each with its own decompression
-  buffer and zstd context. Threads take frames in the order given, so sorted
-  ids read `analysis.tdf_bin` nearly sequentially. Parallel extraction uses
-  the same machinery.
+- `TimsDataHandle::for_each_frame(ids, n, visit, before_visiting)` runs a
+  function on many frames on the opentims worker threads, each with its own
+  decompression buffer and zstd context. Threads take frames in the order
+  given, so sorted ids read `analysis.tdf_bin` nearly sequentially. `visit` is
+  told which worker runs it, and the optional `before_visiting` how many there
+  are, so that per-thread scratch memory can live in a vector rather than in
+  a `thread_local`, which crashes MinGW builds (R's on Windows) when the
+  threads exit. Parallel extraction uses the same machinery.
 - `TimsDataHandle::sum_intensity_in_tof_ranges` sums intensities, per frame,
   over per-scan TOF ranges (several regions in one pass), both over all peaks
   and over peaks at or above an intensity threshold. A region's peaks in a scan

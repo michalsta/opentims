@@ -976,7 +976,7 @@ void TimsDataHandle::decode_frames(const uint32_t* indexes,
         for(const auto& task : to_decode)
             ids.push_back(task.frame_id);
         run_on_frames(ids.data(), ids.size(), n_threads,
-            [&](size_t k, const TimsFrame& frame, char* buffer, ZSTD_DCtx* ctx)
+            [&](size_t k, size_t /* worker */, const TimsFrame& frame, char* buffer, ZSTD_DCtx* ctx)
             {
                 if(frame_has_peaks(frame))
                     decode_into(frame, frame.decompress_into(buffer, ctx), to_decode[k].output, stream);
@@ -1003,10 +1003,13 @@ void TimsDataHandle::decode_frames(const uint32_t* indexes,
 void TimsDataHandle::run_on_frames(const uint32_t* indexes,
                                    size_t no_indexes,
                                    size_t n_threads,
-                                   const std::function<void(size_t, const TimsFrame&, char*, ZSTD_DCtx*)>& visit)
+                                   const std::function<void(size_t, size_t, const TimsFrame&, char*, ZSTD_DCtx*)>& visit,
+                                   const std::function<void(size_t)>& before_visiting)
 {
-    n_threads = (std::min)(n_threads, no_indexes);
-    if(n_threads <= 1)
+    n_threads = (std::max)((std::min)(n_threads, no_indexes), size_t(1));
+    if(before_visiting)
+        before_visiting(n_threads);
+    if(n_threads == 1)
     {
         if(no_indexes == 0)
             return;
@@ -1015,7 +1018,7 @@ void TimsDataHandle::run_on_frames(const uint32_t* indexes,
             throw std::bad_alloc();
         std::unique_ptr<char[]> decomp_buffer(new char[decomp_buffer_size]);  // not zeroed: decompression writes it
         for(size_t k = 0; k < no_indexes; k++)
-            visit(k, frame_descs.at(indexes[k]), decomp_buffer.get(), zstd.get());
+            visit(k, 0, frame_descs.at(indexes[k]), decomp_buffer.get(), zstd.get());
         return;
     }
 
@@ -1067,7 +1070,7 @@ void TimsDataHandle::run_on_frames(const uint32_t* indexes,
         }
     };
 
-    auto worker = [&]()
+    auto worker = [&](size_t worker_index)
     {
         try
         {
@@ -1082,7 +1085,7 @@ void TimsDataHandle::run_on_frames(const uint32_t* indexes,
                 const size_t task = next_task.fetch_add(1);
                 if(task >= no_indexes)
                     break;
-                visit(task, frame_descs.at(indexes[task]), decomp_buffer.get(), zstd.get());
+                visit(task, worker_index, frame_descs.at(indexes[task]), decomp_buffer.get(), zstd.get());
             }
         }
         catch(...)
@@ -1095,7 +1098,7 @@ void TimsDataHandle::run_on_frames(const uint32_t* indexes,
     try
     {
         for(size_t ii = 0; ii < n_threads; ii++)
-            threads.emplace_back(worker);
+            threads.emplace_back(worker, ii);
     }
     catch(...)
     {
@@ -1115,7 +1118,8 @@ void TimsDataHandle::run_on_frames(const uint32_t* indexes,
 
 void TimsDataHandle::for_each_frame(const uint32_t* indexes,
                                     size_t no_indexes,
-                                    const std::function<void(size_t, const TimsFrame&, char*, ZSTD_DCtx*)>& visit)
+                                    const std::function<void(size_t, size_t, const TimsFrame&, char*, ZSTD_DCtx*)>& visit,
+                                    const std::function<void(size_t)>& before_visiting)
 {
     // Restore converter threading on every exit, after any workers have joined.
     struct RestoreConverterThreading
@@ -1123,7 +1127,7 @@ void TimsDataHandle::for_each_frame(const uint32_t* indexes,
         ~RestoreConverterThreading() { ThreadingManager::get_instance().set_converter_threading(); }
     } restore_threading;
     ThreadingManager::get_instance().set_opentims_threading();
-    run_on_frames(indexes, no_indexes, ThreadingManager::get_instance().get_no_opentims_threads(), visit);
+    run_on_frames(indexes, no_indexes, ThreadingManager::get_instance().get_no_opentims_threads(), visit, before_visiting);
 }
 
 namespace
@@ -1185,8 +1189,41 @@ void TimsDataHandle::sum_intensity_in_tof_ranges(const uint32_t* frame_ids,
             scan_keys[sc * K + 2 * g + 1] = tof_stop[g * n_scans + sc];
         }
 
+    // A window of peaks per worker thread, reused across frames: decoded a chunk at
+    // a time, so that it stays in the caches. A scan not finished at the end of a
+    // chunk moves to the window's start and the next chunk is decoded behind it; the
+    // window grows only for scans longer than it.
+    constexpr uint32_t chunk = 4096;
+    struct Window
+    {
+        size_t capacity = 0;
+        std::unique_ptr<uint32_t[]> tofs, intensities;
+        std::unique_ptr<uint64_t[]> all, kept;
+        std::vector<uint32_t> found;   // per key, the first peak not below it
+        uint32_t run_scans[chunk], run_lengths[chunk];
+
+        void reserve(size_t want, size_t keep)
+        {
+            if(want <= capacity)
+                return;
+            const size_t cap = (std::max)(want, 2 * capacity);
+            std::unique_ptr<uint32_t[]> t(new uint32_t[cap]), v(new uint32_t[cap]);  // not zeroed
+            if(keep > 0)
+            {
+                std::memcpy(t.get(), tofs.get(), keep * sizeof(uint32_t));
+                std::memcpy(v.get(), intensities.get(), keep * sizeof(uint32_t));
+            }
+            tofs = std::move(t);
+            intensities = std::move(v);
+            all.reset(new uint64_t[cap + 1]);
+            kept.reset(new uint64_t[cap + 1]);
+            capacity = cap;
+        }
+    };
+    std::vector<std::unique_ptr<Window>> windows;
+
     for_each_frame(frame_ids, no_frames,
-        [&](size_t k, const TimsFrame& frame, char* buffer, ZSTD_DCtx* ctx)
+        [&](size_t k, size_t worker, const TimsFrame& frame, char* buffer, ZSTD_DCtx* ctx)
         {
             // Within a scan, TOFs increase (deltas are positive), so a region's
             // peaks in a scan are a contiguous run: with running sums of the
@@ -1200,42 +1237,10 @@ void TimsDataHandle::sum_intensity_in_tof_ranges(const uint32_t* frame_ids,
             const uint32_t n = frame.num_peaks;
             if(n > 0)
             {
-                // A window of peaks, per thread and reused across frames: decoded
-                // a chunk at a time, so that it stays in the caches. A scan not
-                // finished at the end of a chunk moves to the window's start and
-                // the next chunk is decoded behind it; the window grows only for
-                // scans longer than it.
-                constexpr uint32_t chunk = 4096;
-                struct Window
-                {
-                    size_t capacity = 0;
-                    std::unique_ptr<uint32_t[]> tofs, intensities;
-                    std::unique_ptr<uint64_t[]> all, kept;
-                    std::vector<uint32_t> found;   // per key, the first peak not below it
-                    uint32_t run_scans[chunk], run_lengths[chunk];
-
-                    void reserve(size_t want, size_t keep)
-                    {
-                        if(want <= capacity)
-                            return;
-                        const size_t cap = (std::max)(want, 2 * capacity);
-                        std::unique_ptr<uint32_t[]> t(new uint32_t[cap]), v(new uint32_t[cap]);  // not zeroed
-                        if(keep > 0)
-                        {
-                            std::memcpy(t.get(), tofs.get(), keep * sizeof(uint32_t));
-                            std::memcpy(v.get(), intensities.get(), keep * sizeof(uint32_t));
-                        }
-                        tofs = std::move(t);
-                        intensities = std::move(v);
-                        all.reset(new uint64_t[cap + 1]);
-                        kept.reset(new uint64_t[cap + 1]);
-                        capacity = cap;
-                    }
-                };
-                thread_local std::unique_ptr<Window> window_holder;
-                if(!window_holder)
-                    window_holder.reset(new Window());
-                Window& w = *window_holder;
+                std::unique_ptr<Window>& window = windows[worker];
+                if(!window)
+                    window.reset(new Window());
+                Window& w = *window;
                 w.reserve(2 * chunk, 0);
                 if(w.found.size() < K)
                     w.found.resize(K);
@@ -1362,7 +1367,8 @@ void TimsDataHandle::sum_intensity_in_tof_ranges(const uint32_t* frame_ids,
                 }
             }
             std::copy(sums.begin(), sums.end(), result + k * n_regions * 2);
-        });
+        },
+        [&](size_t n_workers) { windows.resize(n_workers); });
 }
 
 size_t TimsDataHandle::max_peaks_in_frame()

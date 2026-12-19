@@ -16,6 +16,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -155,7 +156,7 @@ TEST(ForEachFrame, VisitsEveryRequestOnceWithItsFrame)
         std::vector<std::atomic<int>> seen(ids.size());
         std::atomic<bool> wrong_frame(false);
         h.for_each_frame(ids.data(), ids.size(),
-            [&](size_t k, const TimsFrame& frame, char* buffer, ZSTD_DCtx* ctx)
+            [&](size_t k, size_t, const TimsFrame& frame, char* buffer, ZSTD_DCtx* ctx)
             {
                 seen[k]++;
                 if(frame.id != ids[k] || buffer == nullptr || ctx == nullptr)
@@ -165,6 +166,56 @@ TEST(ForEachFrame, VisitsEveryRequestOnceWithItsFrame)
         for(size_t k = 0; k < ids.size(); k++)
             EXPECT_EQ(seen[k], 1) << "request " << k << ", " << n_threads << " threads";
     }
+}
+
+TEST(ForEachFrame, WorkersAreNumberedAndCountedFirst)
+{
+    // Per-worker scratch memory sized by before_visiting and indexed by worker is
+    // never shared between threads.
+    ThreadCountGuard guard;
+    const DatasetSpec spec = corrected_dataset(14);
+    TempDir tmp;
+    write_dataset(spec, tmp.path());
+    TimsDataHandle h(tmp.path().string());
+    std::vector<uint32_t> ids = all_ids(spec);
+    for(int rep = 0; rep < 3; rep++)
+        ids.insert(ids.end(), ids.begin(), ids.end());
+    for(size_t n_threads : {1, 2, 8})
+    {
+        ThreadingManager::get_instance().set_num_threads(n_threads);
+        size_t before_calls = 0, n_workers = 0;
+        std::unique_ptr<std::atomic<int>[]> busy;
+        std::atomic<bool> bad(false), shared(false);
+        h.for_each_frame(ids.data(), ids.size(),
+            [&](size_t, size_t worker, const TimsFrame&, char*, ZSTD_DCtx*)
+            {
+                if(before_calls != 1 || worker >= n_workers)
+                {
+                    bad = true;
+                    return;
+                }
+                if(busy[worker]++ != 0)
+                    shared = true;
+                std::this_thread::yield();
+                busy[worker]--;
+            },
+            [&](size_t n)
+            {
+                before_calls++;
+                n_workers = n;
+                busy.reset(new std::atomic<int>[n]());
+            });
+        EXPECT_EQ(before_calls, 1u) << n_threads << " threads";
+        EXPECT_GE(n_workers, 1u);
+        EXPECT_LE(n_workers, ThreadingManager::get_instance().get_no_opentims_threads_planned());   // n_threads, times I/O overhead
+        EXPECT_FALSE(bad) << n_threads << " threads";
+        EXPECT_FALSE(shared) << n_threads << " threads";
+    }
+    // No frames: still counted, never visited.
+    size_t counted = 0;
+    h.for_each_frame(ids.data(), 0, [](size_t, size_t, const TimsFrame&, char*, ZSTD_DCtx*) { FAIL(); },
+                     [&](size_t n) { counted = n; });
+    EXPECT_EQ(counted, 1u);
 }
 
 TEST(ForEachFrame, RethrowsTheVisitorsException)
@@ -180,7 +231,7 @@ TEST(ForEachFrame, RethrowsTheVisitorsException)
         ThreadingManager::get_instance().set_num_threads(n_threads);
         try
         {
-            h.for_each_frame(ids.data(), ids.size(), [](size_t k, const TimsFrame&, char*, ZSTD_DCtx*)
+            h.for_each_frame(ids.data(), ids.size(), [](size_t k, size_t, const TimsFrame&, char*, ZSTD_DCtx*)
             {
                 if(k == 7)
                     throw std::runtime_error("visitor failed on request 7");

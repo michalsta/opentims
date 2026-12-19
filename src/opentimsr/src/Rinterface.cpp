@@ -96,14 +96,22 @@ Rcpp::DataFrame raw_columns_df(TimsDataHandle& tdh, const std::vector<uint32_t>&
     // Frame by frame on the worker threads: decoded into a per-thread buffer and
     // converted to doubles while still in cache, rather than decoded whole and
     // converted on one thread afterwards.
+    // A buffer per worker thread, reused across its frames. Not a thread_local:
+    // MinGW builds (R's on Windows) crash when threads with one exit.
+    struct Scratch
+    {
+        std::unique_ptr<uint32_t[]> raw;
+        size_t capacity = 0;
+    };
+    std::vector<Scratch> scratch;
     tdh.for_each_frame(frame_ids.data(), frame_ids.size(),
-        [&](size_t k, const TimsFrame& frame, char* buffer, ZSTD_DCtx* ctx)
+        [&](size_t k, size_t worker, const TimsFrame& frame, char* buffer, ZSTD_DCtx* ctx)
         {
             const size_t m = frame.num_peaks;
             if(m == 0)
                 return;
-            thread_local std::unique_ptr<uint32_t[]> raw;
-            thread_local size_t capacity = 0;
+            std::unique_ptr<uint32_t[]>& raw = scratch[worker].raw;
+            size_t& capacity = scratch[worker].capacity;
             if(capacity < m)
             {
                 raw.reset(new uint32_t[4 * m]);   // not zeroed: the decoder writes it
@@ -118,7 +126,8 @@ Rcpp::DataFrame raw_columns_df(TimsDataHandle& tdh, const std::vector<uint32_t>&
                 for(size_t ii = 0; ii < m; ii++)
                     dst[ii] = src[ii];
             }
-        });
+        },
+        [&](size_t n_workers) { scratch.resize(n_workers); });
 
     return DataFrame::create( Named("frame")     = columns[0],
                               Named("scan")      = columns[1],

@@ -124,4 +124,67 @@ def set_num_threads(n):
     opentimspy_cpp.set_num_threads(n)
 
 
+def simd_level():
+    """
+    The SIMD level the frame decoder runs at: a tuple of the level ("baseline",
+    "v2", "v3" or "v4"; the x86-64 levels), what its kernels are vectorised to
+    ("sse2", "sse4", "avx2", "avx512", "neon", or "... (plain loops)" where the
+    C++ standard library has no std::experimental::simd), and how many 32-bit
+    words fit in a vector.
+
+    The best level the CPU supports is chosen at first use. The environment
+    variable OPENTIMS_SIMD_LEVEL, set before that, or set_simd_level() change it.
+    """
+    return opentimspy_cpp.simd_level()
+
+
+def simd_levels_available():
+    """The SIMD levels this build has and this CPU can run, lowest first."""
+    return opentimspy_cpp.simd_levels_available()
+
+
+def set_simd_level(level):
+    """
+    Run the frame decoder at the given SIMD level (see simd_level()). Every
+    level gives the same results; this is for benchmarks and for CPUs whose
+    wide vector units are slow. Returns False, and changes nothing, if the
+    level is not available here.
+    """
+    return opentimspy_cpp.set_simd_level(level)
+
+
+def set_huge_pages(mode):
+    """
+    Choose how large extraction outputs get transparent huge pages (Linux).
+
+    mode: "auto" (the default), "on" or "off"; True and False mean "on" and "off".
+
+    - "auto": with up to 4 extraction threads (see set_num_threads), large
+      output arrays, both those OpenTIMS allocates and those passed to query()
+      as a dict, are marked for huge pages as far as the kernel has free ones
+      at hand, so that nothing waits for memory to be defragmented. That made
+      1-2 threaded extraction a quarter to a third faster. With more threads
+      memory bandwidth decides, ordinary pages were faster, and memory is left
+      alone.
+    - "on": mark them whatever the thread count and free memory, and fill them
+      up front with more than 4 threads. On a machine with fragmented memory
+      the kernel then defragments while extraction waits, which can make it
+      several times slower.
+    - "off": never touch output memory.
+
+    The environment variable OPENTIMS_HUGE_PAGES=auto|on|off, set before the
+    first query, does the same. Elsewhere than on Linux this does nothing.
+    """
+    if mode is True:
+        mode = "on"
+    elif mode is False:
+        mode = "off"
+    opentimspy_cpp.set_huge_pages_mode(str(mode))
+
+
+def huge_pages_mode():
+    """The current huge pages mode, "auto", "on" or "off": see set_huge_pages()."""
+    return opentimspy_cpp.huge_pages_mode()
+
+
 __version__ = importlib.metadata.version("opentimspy")

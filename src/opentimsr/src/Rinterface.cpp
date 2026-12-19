@@ -80,19 +80,54 @@ Rcpp::DataFrame raw_columns_df(TimsDataHandle& tdh, const std::vector<uint32_t>&
 
     const size_t peaks_no = tdh.no_peaks_in_frames(frame_ids.data(), frame_ids.size());
 
-    // Uninitialised buffer, filled by the core: 4 consecutive columns of peaks_no values.
-    std::unique_ptr<uint32_t[]> raw(new uint32_t[4 * peaks_no]);
-    tdh.extract_frames(frame_ids.data(), frame_ids.size(), raw.get());
-
     NumericVector columns[4];
+    double* out[4];
     for(size_t col = 0; col < 4; col++)
     {
         columns[col] = NumericVector(Rf_allocVector(REALSXP, peaks_no));
-        const uint32_t* src = raw.get() + col * peaks_no;
-        double* dst = REAL(columns[col]);
-        for(size_t ii = 0; ii < peaks_no; ii++)
-            dst[ii] = src[ii];
+        out[col] = REAL(columns[col]);
     }
+
+    // Each frame's peaks start where the previous frame's end.
+    std::vector<size_t> offsets(frame_ids.size() + 1, 0);
+    for(size_t k = 0; k < frame_ids.size(); k++)
+        offsets[k + 1] = offsets[k] + tdh.get_frame_descs().at(frame_ids[k]).num_peaks;
+
+    // Frame by frame on the worker threads: decoded into a per-thread buffer and
+    // converted to doubles while still in cache, rather than decoded whole and
+    // converted on one thread afterwards.
+    // A buffer per worker thread, reused across its frames. Not a thread_local:
+    // MinGW builds (R's on Windows) crash when threads with one exit.
+    struct Scratch
+    {
+        std::unique_ptr<uint32_t[]> raw;
+        size_t capacity = 0;
+    };
+    std::vector<Scratch> scratch;
+    tdh.for_each_frame(frame_ids.data(), frame_ids.size(),
+        [&](size_t k, size_t worker, const TimsFrame& frame, char* buffer, ZSTD_DCtx* ctx)
+        {
+            const size_t m = frame.num_peaks;
+            if(m == 0)
+                return;
+            std::unique_ptr<uint32_t[]>& raw = scratch[worker].raw;
+            size_t& capacity = scratch[worker].capacity;
+            if(capacity < m)
+            {
+                raw.reset(new uint32_t[4 * m]);   // not zeroed: the decoder writes it
+                capacity = m;
+            }
+            frame.save_to_buffs(raw.get(), raw.get() + m, raw.get() + 2 * m, raw.get() + 3 * m,
+                                nullptr, nullptr, nullptr, buffer, ctx);
+            for(size_t col = 0; col < 4; col++)
+            {
+                const uint32_t* src = raw.get() + col * m;
+                double* dst = out[col] + offsets[k];
+                for(size_t ii = 0; ii < m; ii++)
+                    dst[ii] = src[ii];
+            }
+        },
+        [&](size_t n_workers) { scratch.resize(n_workers); });
 
     return DataFrame::create( Named("frame")     = columns[0],
                               Named("scan")      = columns[1],

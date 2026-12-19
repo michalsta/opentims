@@ -7,21 +7,30 @@ retrigger a job, update this file in the same change.
 
 | Workflow | Runs on | Notes |
 |---|---|---|
-| `r_check.yml` (R CMD check) | pushes and PRs touching the R package, the C++ core, `pytest/test.d`, `CHANGELOG.md` or itself; release | the quick R checks |
-| `run_tests.yml` (named "Build") | pushes to `master`, `main`, `devel`, `tests`, `ci-test`; release | pytest |
-| `cpp_tests.yml` | pushes to the same branches; by hand | not part of the release |
+| `r_check.yml` (R CMD check) | pushes and PRs touching the R package, the C++ core, `pytest/test.d`, `CHANGELOG.md` or itself; release; by hand | the quick R checks |
+| `run_tests.yml` (named "Build") | every PR; pushes to `master`, `main`, `devel`, `tests`, `ci-test`; release | pytest |
+| `cpp_tests.yml` | every PR; pushes to the same branches; by hand | not part of the release |
+| `rust_tests.yml` | pushes to the same branches; release; by hand | the Rust crate |
+| `build_crate.yml` | release; by hand | the `.crate` as uploaded to crates.io |
 | `build_wheels.yml` (also named "Build") | pushes to `ci-test`; release | |
-| `cran_flavours.yml` | **weekly (Mon 04:00 UTC), release, by hand, and pushes that change it or `.github/scripts/fedora_clang_check.sh`**. **Not on ordinary pushes, by decision**: 14 slow jobs. | `gh workflow run cran_flavours.yml` |
-| `publish.yml` (Release) | `v*` tags (**publishes**); by hand without a tag (dry run) | calls `build_wheels`, `run_tests`, `r_check`, `cran_flavours` |
+| `cran_flavours.yml` | PRs touching what `r_check.yml` watches (or `.github/scripts/fedora_clang_check.sh`); weekly (Mon 04:00 UTC), gated; release; by hand; pushes that change it or its script. **Not on ordinary pushes, by decision**: 13 slow jobs. | `gh workflow run cran_flavours.yml` |
+| `publish.yml` (Release) | `v*` tags (**publishes**); by hand without a tag (dry run) | calls `build_wheels`, `run_tests`, `rust_tests`, `build_crate`, `r_check`, `cran_flavours` |
 
-So a change to the R package or the C++ core is **not** checked on CRAN's
-setups until the next weekly run or release. Before tagging a release after
-such a change, run `cran_flavours.yml` by hand, so a failure there doesn't
-stop the release halfway.
+The weekly `cran_flavours.yml` run is gated by its `changed` job: it checks
+only if master's commit differs from the one the last completed scheduled run
+saw, or if no scheduled run has actually checked that commit in 28 days (so
+that changes on CRAN's side, R-devel, compilers and R-hub images, still
+surface). Every other trigger always checks.
+
+So a change to the R package or the C++ core that arrives through a pull
+request is checked on CRAN's setups before it is merged. One pushed straight
+to master is **not**, until the next weekly run or release: before tagging a
+release after such a change, run `cran_flavours.yml` by hand, so a failure
+there doesn't stop the release halfway.
 
 `workflow_dispatch` only works for workflows on the default branch. To try
-a workflow change on a branch, rely on a push trigger. The pytest, wheel and
-C++ workflows run on a push to `ci-test`.
+a workflow change on a branch, open a pull request, or push to `ci-test`
+(pytest, wheels, C++ and Rust).
 
 ## `r_check.yml`: R CMD check
 
@@ -68,7 +77,7 @@ flavours), donttest (`--as-cran` runs `\donttest` already), and clang23
 
 | Job | Why |
 |---|---|
-| pytest on Linux x86/ARM, Windows x86/ARM, macOS Intel/arm64, Python 3.9–3.14 | every platform and Python version wheels are built for; `requires-python = ">=3.9"` |
+| pytest on Linux x86/ARM, Windows x86/ARM, macOS Intel/arm64, Python 3.10–3.14 | every platform and Python version wheels are built for; `requires-python = ">=3.10"` |
 | [clang] on Linux, x86 and ARM | the default compiler is gcc there. clang catches non-portable C++. |
 | Bruker bridge steps (PyPI and git versions) | the proprietary converter path through `so_manager` and dlopen, which open-source tests never reach |
 
@@ -78,6 +87,15 @@ flavours), donttest (`--as-cran` runs `\donttest` already), and clang23
 |---|---|
 | Build wheels on six runners | cibuildwheel builds and tests the wheels released to PyPI. CPython and PyPy, minus versions below 3.10 and `cp310-win_arm64`. |
 | Build source distribution | the sdist on PyPI, for platforms without a wheel |
+
+## `rust_tests.yml` and `build_crate.yml`: the Rust crate
+
+| Job | Why |
+|---|---|
+| Build, test, clippy and `cargo package` on Linux x86/ARM, macOS arm64/Intel, Windows x86/ARM | the crate on every platform the wheels target; Windows keeps the symlinks the crate relies on |
+| System SQLite and zstd (Linux) | `--no-default-features --features system-zstd`: links the system SQLite and libzstd instead of building them, as distribution packages do |
+| MSRV | `rust-version` in `Cargo.toml` must hold; `libsqlite3-sys` is held at 0.28 for it |
+| Package and test the crate (`build_crate.yml`) | `cargo test` inside the unpacked `.crate`, so a file missing from `include` fails before release |
 
 ## `cpp_tests.yml`: C++ core
 
@@ -98,9 +116,10 @@ lowered for ASan and TSan on recent kernels.
 ## `publish.yml`: Release
 
 Runs only for a `v*` tag, or as a dry run by hand. It checks that the tag,
-`pyproject.toml` and `DESCRIPTION` versions agree and that `CHANGELOG.md` has
-a dated section. It then runs every workflow above except `cpp_tests.yml`,
-builds the R Windows binary (tested by running the test suite against it)
-and a symlink-free repository archive, and publishes in this order: GitHub
-release as a draft, PyPI, then the draft made public. Don't rename the file:
-PyPI's trusted publisher is bound to it.
+`pyproject.toml`, `DESCRIPTION` and the Rust crate's `Cargo.toml` versions
+agree and that `CHANGELOG.md` has a dated section. It then runs every
+workflow above except `cpp_tests.yml`, builds the R Windows binary (tested by
+running the test suite against it) and a symlink-free repository archive,
+and publishes in this order: GitHub release as a draft, PyPI and crates.io,
+then the draft made public. Don't rename the file: PyPI's and crates.io's
+trusted publishers are bound to it.

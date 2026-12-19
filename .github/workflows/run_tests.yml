@@ -8,6 +8,7 @@ on:
             - master
             - devel
             - tests
+    pull_request:
     workflow_call:
         inputs:
             ref:
@@ -22,15 +23,11 @@ jobs:
     strategy:
       matrix:
         os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, macos-15-intel, macos-latest, windows-11-arm]
-        python-version: ["3.9", "3.10", "3.11", "3.12", "3.13", "3.14"]
+        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
         compiler: [default, clang]
         exclude:
         - os: windows-11-arm
           python-version: "3.10"
-        - os: windows-11-arm
-          python-version: "3.9"
-        - os: windows-latest
-          python-version: "3.9"
         # clang only on Linux
         - os: windows-latest
           compiler: clang

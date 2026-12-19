@@ -47,7 +47,10 @@ fn main() {
         let levels: [(&str, &[&str]); 3] = [
             ("v2", &["-msse4.2", "-mpopcnt"]),
             ("v3", &["-mavx2", "-mfma"]),
-            ("v4", &["-mavx512f", "-mavx512bw", "-mavx512dq", "-mavx512vl"]),
+            (
+                "v4",
+                &["-mavx512f", "-mavx512bw", "-mavx512dq", "-mavx512vl"],
+            ),
         ];
         for (level, flags) in levels {
             let mut kernels = cc::Build::new();

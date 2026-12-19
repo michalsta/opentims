@@ -31,7 +31,10 @@ What is there:
   your own buffers with `extract_into`; multithreaded (`set_num_threads`);
 - `frames_tic()`, `sum_intensity_in_tof_ranges(...)`;
 - `for_each_peak` / `try_for_each_peak`: visit the peaks of a frame without storing them;
-- the converters: `tof_to_mz`, `mz_to_tof`, `scan_to_inv_mobility`, `inv_mobility_to_scan`.
+- the converters: `tof_to_mz`, `mz_to_tof`, `scan_to_inv_mobility`, `inv_mobility_to_scan`;
+- threads of your own: `OpenTims` is `Send` and `Sync`, so threads may share one
+  handle; give each a `Workspace` and use `extract_into_with` / `for_each_peak_with`,
+  which decode on the calling thread with the workspace's buffer and zstd context.
 
 ## m/z and inverse ion mobility
 

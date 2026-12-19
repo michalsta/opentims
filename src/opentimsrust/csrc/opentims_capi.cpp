@@ -14,6 +14,7 @@
 
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <algorithm>
 #include <atomic>
 #include <mutex>
@@ -27,6 +28,7 @@
 extern "C" {
 
 typedef struct OtHandle OtHandle;
+typedef struct OtWorkspace OtWorkspace;
 
 typedef struct OtFrameInfo
 {
@@ -104,6 +106,57 @@ R guarded(char** err, R fail_value, F&& f)
 }
 
 TimsDataHandle& H(OtHandle* h) { return *reinterpret_cast<TimsDataHandle*>(h); }
+
+// Scratch for decoding on the caller's thread: a decompression buffer, grown to the
+// largest frame decoded so far, and a zstd context. Used by one thread at a time.
+struct Workspace
+{
+    std::unique_ptr<char[]> buffer;
+    size_t capacity = 0;
+    std::unique_ptr<ZSTD_DCtx, size_t(*)(ZSTD_DCtx*)> ctx{nullptr, &ZSTD_freeDCtx};
+
+    char* buffer_for(const TimsFrame& frame)
+    {
+        const size_t needed = frame.data_size_bytes();
+        if(needed > capacity)
+        {
+            buffer.reset(new char[needed]);  // not zeroed: decompression writes it
+            capacity = needed;
+        }
+        return buffer.get();
+    }
+};
+
+Workspace& W(OtWorkspace* w) { return *reinterpret_cast<Workspace*>(w); }
+
+// The frame with the given id, or an error naming it.
+const TimsFrame& frame_or_throw(OtHandle* h, uint32_t id)
+{
+    auto& descs = H(h).get_frame_descs();
+    auto it = descs.find(id);
+    if(it == descs.end())
+        throw std::out_of_range("no frame with id " + std::to_string(id) + " in the dataset");
+    return it->second;
+}
+
+// Visits every peak of one frame; returns 1 when all peaks were visited, 2 when the
+// visitor stopped the walk.
+int walk_peaks(const TimsFrame& frame, ot_peak_visitor visit, void* ctx, char* buffer, ZSTD_DCtx* zctx)
+{
+    struct Stop {};
+    try
+    {
+        frame.for_each_peak([&](uint32_t scan, uint32_t tof, uint32_t intensity) {
+            if(visit(ctx, scan, tof, intensity) != 0)
+                throw Stop{};
+        }, buffer, zctx);
+    }
+    catch(const Stop&)
+    {
+        return 2;
+    }
+    return 1;
+}
 
 // The converters take uint32_t sizes.
 constexpr size_t CHUNK = size_t(1) << 30;
@@ -328,21 +381,60 @@ int ot_set_inv_ion_mobility_lookup_frame(OtHandle* h, int has_frame, uint32_t fr
 // visited, 2 when the visitor stopped the walk, 0 on error.
 int ot_for_each_peak(OtHandle* h, uint32_t frame_id, ot_peak_visitor visit, void* ctx, char** err)
 {
-    struct Stop {};
     return guarded(err, 0, [&] {
-        const TimsFrame& frame = H(h).get_frame(frame_id);
-        try
+        return walk_peaks(H(h).get_frame(frame_id), visit, ctx, nullptr, nullptr);
+    });
+}
+
+OtWorkspace* ot_workspace_new(char** err)
+{
+    return guarded(err, static_cast<OtWorkspace*>(nullptr), [&] {
+        auto w = std::make_unique<Workspace>();
+        w->ctx.reset(ZSTD_createDCtx());
+        if(!w->ctx)
+            throw std::bad_alloc();
+        return reinterpret_cast<OtWorkspace*>(w.release());
+    });
+}
+
+void ot_workspace_free(OtWorkspace* w)
+{
+    delete reinterpret_cast<Workspace*>(w);
+}
+
+// As ot_extract_frames(), decoding the frames one after another on the calling thread
+// with the workspace's scratch: nothing of the handle's is written, so other threads
+// may use the handle meanwhile (each with its own workspace).
+int ot_extract_frames_ws(OtHandle* h, OtWorkspace* ws, const uint32_t* ids, size_t n,
+                         uint32_t* frame_ids, uint32_t* scan_ids, uint32_t* tofs, uint32_t* intensities,
+                         double* mzs, double* inv_ion_mobilities, double* retention_times, char** err)
+{
+    return guarded(err, 0, [&] {
+        Workspace& w = W(ws);
+        auto at = [](auto* column, size_t offset) { return column == nullptr ? nullptr : column + offset; };
+        size_t offset = 0;
+        for(size_t ii = 0; ii < n; ii++)
         {
-            frame.for_each_peak([&](uint32_t scan, uint32_t tof, uint32_t intensity) {
-                if(visit(ctx, scan, tof, intensity) != 0)
-                    throw Stop{};
-            });
-        }
-        catch(const Stop&)
-        {
-            return 2;
+            const TimsFrame& frame = frame_or_throw(h, ids[ii]);
+            if(frame.num_peaks == 0)
+                continue;
+            frame.save_to_buffs(at(frame_ids, offset), at(scan_ids, offset), at(tofs, offset), at(intensities, offset),
+                                at(mzs, offset), at(inv_ion_mobilities, offset), at(retention_times, offset),
+                                w.buffer_for(frame), w.ctx.get());
+            offset += frame.num_peaks;
         }
         return 1;
+    });
+}
+
+// As ot_for_each_peak(), with the workspace's scratch instead of a buffer and a zstd
+// context allocated for the call.
+int ot_for_each_peak_ws(OtHandle* h, OtWorkspace* ws, uint32_t frame_id, ot_peak_visitor visit, void* ctx, char** err)
+{
+    return guarded(err, 0, [&] {
+        const TimsFrame& frame = frame_or_throw(h, frame_id);
+        Workspace& w = W(ws);
+        return walk_peaks(frame, visit, ctx, frame.num_peaks == 0 ? nullptr : w.buffer_for(frame), w.ctx.get());
     });
 }
 

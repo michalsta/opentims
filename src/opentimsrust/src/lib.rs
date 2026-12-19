@@ -31,8 +31,40 @@
 //! # Threads
 //!
 //! Extraction runs on a pool of worker threads, sized with [`set_num_threads`]
-//! (default: all hardware threads). An [`OpenTims`] handle may be moved to another
-//! thread but not shared between threads: open one handle per thread instead.
+//! (default: all hardware threads). An [`OpenTims`] handle is `Send` and `Sync`: one
+//! handle may be shared by several threads, which may all extract from it at once.
+//!
+//! To decode on threads of your own (rayon, a pipeline over frames...), give each
+//! thread a [`Workspace`] and use [`OpenTims::extract_into_with`] or
+//! [`OpenTims::for_each_peak_with`]: they decode on the calling thread, reusing the
+//! workspace's buffer and zstd context from call to call.
+//!
+//! ```no_run
+//! use opentimsrust::{OpenTims, PeakBuffers, Workspace};
+//!
+//! let ot = OpenTims::open("sample.d")?;
+//! let ids: Vec<u32> = ot.frames().iter().map(|f| f.id).collect();
+//! let cap = ot.max_peaks_in_frame();
+//! std::thread::scope(|s| {
+//!     for t in 0..4 {
+//!         let (ot, ids) = (&ot, &ids);
+//!         s.spawn(move || -> opentimsrust::Result<()> {
+//!             let mut ws = Workspace::new()?;
+//!             let (mut tof, mut intensity) = (vec![0; cap], vec![0; cap]);
+//!             for &id in ids.iter().skip(t).step_by(4) {
+//!                 let n = ot.extract_into_with(&mut ws, &[id], PeakBuffers {
+//!                     tof: Some(&mut tof),
+//!                     intensity: Some(&mut intensity),
+//!                     ..Default::default()
+//!                 })?;
+//!                 // tof[..n], intensity[..n]
+//!             }
+//!             Ok(())
+//!         });
+//!     }
+//! });
+//! # Ok::<(), opentimsrust::Error>(())
+//! ```
 
 use std::ffi::{CStr, CString};
 use std::fmt;
@@ -338,9 +370,49 @@ pub struct OpenTims {
     path: PathBuf,
 }
 
-// The handle owns its state; nothing ties it to the thread that opened it. It is not
-// Sync: extraction uses buffers shared through the handle.
+// The handle owns its state; nothing ties it to the thread that opened it.
 unsafe impl Send for OpenTims {}
+// Every method taking &self is safe to call from several threads at once: the core
+// decodes with per-call or per-worker scratch whenever its own is in use, the
+// converters keep no state between calls (Bruker's library is called under a lock),
+// and the methods that change the handle take &mut self.
+unsafe impl Sync for OpenTims {}
+
+/// Scratch for decoding frames on the calling thread: a decompression buffer and a
+/// zstd context, reused by every call it is passed to. Give each thread its own.
+pub struct Workspace {
+    raw: NonNull<ffi::OtWorkspace>,
+}
+
+// Nothing ties a workspace to a thread; using one from two threads at once needs
+// &mut from both, which the borrow checker refuses.
+unsafe impl Send for Workspace {}
+
+impl Workspace {
+    pub fn new() -> Result<Workspace> {
+        let mut err = ErrSlot::new();
+        let raw = unsafe { ffi::ot_workspace_new(err.ptr()) };
+        NonNull::new(raw)
+            .map(|raw| Workspace { raw })
+            .ok_or_else(|| err.take())
+    }
+
+    fn w(&mut self) -> *mut ffi::OtWorkspace {
+        self.raw.as_ptr()
+    }
+}
+
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        unsafe { ffi::ot_workspace_free(self.raw.as_ptr()) };
+    }
+}
+
+impl fmt::Debug for Workspace {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Workspace").finish_non_exhaustive()
+    }
+}
 
 impl Drop for OpenTims {
     fn drop(&mut self) {
@@ -490,7 +562,29 @@ impl OpenTims {
 
     /// As [`query`](Self::query), into caller-provided buffers. Returns the number of
     /// peaks written to each column given.
-    pub fn extract_into(&self, frame_ids: &[u32], mut out: PeakBuffers<'_>) -> Result<usize> {
+    pub fn extract_into(&self, frame_ids: &[u32], out: PeakBuffers<'_>) -> Result<usize> {
+        self.extract(None, frame_ids, out)
+    }
+
+    /// As [`extract_into`](Self::extract_into), decoding the frames one after another
+    /// on the calling thread with the scratch in `ws`, instead of on the core's worker
+    /// threads. For callers that run threads of their own: each with its own
+    /// [`Workspace`], all on one shared handle.
+    pub fn extract_into_with(
+        &self,
+        ws: &mut Workspace,
+        frame_ids: &[u32],
+        out: PeakBuffers<'_>,
+    ) -> Result<usize> {
+        self.extract(Some(ws), frame_ids, out)
+    }
+
+    fn extract(
+        &self,
+        ws: Option<&mut Workspace>,
+        frame_ids: &[u32],
+        mut out: PeakBuffers<'_>,
+    ) -> Result<usize> {
         let n = self.num_peaks_in_frames(frame_ids)?;
         let lens = [
             ("frame", out.frame.as_ref().map(|b| b.len())),
@@ -519,20 +613,45 @@ impl OpenTims {
         if n == 0 {
             return Ok(0);
         }
+        let cols = (
+            opt_ptr(&mut out.frame),
+            opt_ptr(&mut out.scan),
+            opt_ptr(&mut out.tof),
+            opt_ptr(&mut out.intensity),
+            opt_ptr(&mut out.mz),
+            opt_ptr(&mut out.inv_ion_mobility),
+            opt_ptr(&mut out.retention_time),
+        );
         check(|err| unsafe {
-            ffi::ot_extract_frames(
-                self.h(),
-                frame_ids.as_ptr(),
-                frame_ids.len(),
-                opt_ptr(&mut out.frame),
-                opt_ptr(&mut out.scan),
-                opt_ptr(&mut out.tof),
-                opt_ptr(&mut out.intensity),
-                opt_ptr(&mut out.mz),
-                opt_ptr(&mut out.inv_ion_mobility),
-                opt_ptr(&mut out.retention_time),
-                err,
-            )
+            match ws {
+                None => ffi::ot_extract_frames(
+                    self.h(),
+                    frame_ids.as_ptr(),
+                    frame_ids.len(),
+                    cols.0,
+                    cols.1,
+                    cols.2,
+                    cols.3,
+                    cols.4,
+                    cols.5,
+                    cols.6,
+                    err,
+                ),
+                Some(ws) => ffi::ot_extract_frames_ws(
+                    self.h(),
+                    ws.w(),
+                    frame_ids.as_ptr(),
+                    frame_ids.len(),
+                    cols.0,
+                    cols.1,
+                    cols.2,
+                    cols.3,
+                    cols.4,
+                    cols.5,
+                    cols.6,
+                    err,
+                ),
+            }
         })?;
         Ok(n)
     }
@@ -731,6 +850,50 @@ impl OpenTims {
     where
         F: FnMut(u32, u32, u32) -> ControlFlow<B>,
     {
+        self.walk_peaks(None, frame_id, visit)
+    }
+
+    /// As [`for_each_peak`](Self::for_each_peak), with the scratch in `ws` instead of a
+    /// decompression buffer and zstd context allocated for the call: for walking many
+    /// frames, on threads of the caller's own.
+    pub fn for_each_peak_with<F>(
+        &self,
+        ws: &mut Workspace,
+        frame_id: u32,
+        mut visit: F,
+    ) -> Result<()>
+    where
+        F: FnMut(u32, u32, u32),
+    {
+        self.try_for_each_peak_with(ws, frame_id, |scan, tof, intensity| {
+            visit(scan, tof, intensity);
+            ControlFlow::<()>::Continue(())
+        })
+        .map(|_| ())
+    }
+
+    /// As [`try_for_each_peak`](Self::try_for_each_peak), with the scratch in `ws`.
+    pub fn try_for_each_peak_with<B, F>(
+        &self,
+        ws: &mut Workspace,
+        frame_id: u32,
+        visit: F,
+    ) -> Result<Option<B>>
+    where
+        F: FnMut(u32, u32, u32) -> ControlFlow<B>,
+    {
+        self.walk_peaks(Some(ws), frame_id, visit)
+    }
+
+    fn walk_peaks<B, F>(
+        &self,
+        ws: Option<&mut Workspace>,
+        frame_id: u32,
+        visit: F,
+    ) -> Result<Option<B>>
+    where
+        F: FnMut(u32, u32, u32) -> ControlFlow<B>,
+    {
         struct Ctx<B, F> {
             visit: F,
             brk: Option<B>,
@@ -768,14 +931,25 @@ impl OpenTims {
             panic: None,
         };
         let mut err = ErrSlot::new();
+        let ctx_ptr = &mut ctx as *mut Ctx<B, F> as *mut c_void;
         let rc = unsafe {
-            ffi::ot_for_each_peak(
-                self.h(),
-                frame_id,
-                trampoline::<B, F>,
-                &mut ctx as *mut Ctx<B, F> as *mut c_void,
-                err.ptr(),
-            )
+            match ws {
+                None => ffi::ot_for_each_peak(
+                    self.h(),
+                    frame_id,
+                    trampoline::<B, F>,
+                    ctx_ptr,
+                    err.ptr(),
+                ),
+                Some(ws) => ffi::ot_for_each_peak_ws(
+                    self.h(),
+                    ws.w(),
+                    frame_id,
+                    trampoline::<B, F>,
+                    ctx_ptr,
+                    err.ptr(),
+                ),
+            }
         };
         if let Some(payload) = ctx.panic.take() {
             resume_unwind(payload);

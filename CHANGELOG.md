@@ -12,8 +12,9 @@ Each release's section becomes the notes of its GitHub release, and
 ### Rust
 
 - New: `opentimsrust`, Rust bindings in `src/opentimsrust`. The core is
-  compiled into the crate; SQLite and zstd come from `libsqlite3-sys` and
-  `zstd-sys`. Covers opening datasets (converter choice, pressure
+  compiled into the crate, with the frame decoder's runtime SIMD dispatch on
+  x86 with GCC or Clang, as in the Python module; SQLite and zstd come from
+  `libsqlite3-sys` and `zstd-sys`. Covers opening datasets (converter choice, pressure
   compensation), frame metadata, multithreaded extraction of any column
   subset into new or caller-provided buffers, per-frame TIC,
   `sum_intensity_in_tof_ranges`, per-frame peak visitors, the four

@@ -176,6 +176,10 @@ cmake --build build-tests && ctest --test-dir build-tests --output-on-failure -j
 
 ## CI
 
+`.github/workflows/README.md` is the CI memo: when each workflow runs and
+why each job exists. Read it before changing CI, and update it with the
+change.
+
 The C++ and Python suites run on every pull request and on pushes to
 `master`, `main`, `devel`, `tests` and `ci-test`; `r_check.yml` on pushes and
 pull requests that touch what the R package builds, `cran_flavours.yml` on
@@ -197,15 +201,20 @@ such pull requests.
   on Windows/macOS/Linux, R release/devel/4.3, and a plain `R CMD check` on
   each OS with R release, all with `error_on = "warning"`. Warnings fail the
   job.
-- `cran_flavours.yml` — `--as-cran` on Linux setups mirroring CRAN's r-devel
-  machines, weekly (only if the commit changed since the last scheduled run
-  or was last checked 28 or more days ago; the `changed` job decides) and on
-  release: fedora-clang rebuilt from CRAN's published
-  recipe (LLVM release + libc++, R-devel from source;
-  `.github/scripts/fedora_clang_check.sh`, runnable in a fresh `fedora:44`
-  container), and R-hub images for fedora-gcc, debian-clang, gcc/clang
-  ASan+UBSan and valgrind. Sanitizer/valgrind reports in test output fail
-  the job. Bump `LLVM_VERSION`/`PANDOC_VERSION` in the script when CRAN does.
+- `cran_flavours.yml` — `--as-cran` on setups mirroring CRAN's check
+  machines: fedora-clang rebuilt from CRAN's published recipe (LLVM release +
+  libc++, R-devel from source; `.github/scripts/fedora_clang_check.sh`,
+  runnable in a fresh `fedora:44` container); R-hub images for fedora-gcc,
+  debian-clang, gcc/clang ASan+UBSan and valgrind; Rocker's r-devel-san; and
+  macOS arm64/Intel with CRAN's R and zstd from CRAN's macOS recipes.
+  Sanitizer/valgrind reports in test output fail the job. Bump
+  `LLVM_VERSION`/`PANDOC_VERSION` in the script when CRAN does.
+  It runs on pull requests that touch what the R package builds, weekly
+  (only if the commit changed since the last scheduled run or was last
+  checked 28 or more days ago; the `changed` job decides), on release, by
+  hand and when it changes — deliberately not on ordinary pushes. After
+  pushing a change to the R package or the C++ core straight to master, run
+  it by hand (`gh workflow run cran_flavours.yml`) before tagging a release.
 - `publish.yml` — the release; **pushing a `v*` tag publishes.** It calls
   `build_wheels.yml` (cibuildwheel), `run_tests.yml`, `r_check.yml` and
   `cran_flavours.yml`, `rust_tests.yml` and `build_crate.yml`, builds

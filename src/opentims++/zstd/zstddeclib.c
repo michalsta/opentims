@@ -15874,6 +15874,23 @@ void HUF_decompress4X1_usingDTable_internal_fast_c_loop(HUF_DecompressFastArgs* 
         bits[(_stream)] <<= nbBits;                                 \
     } while (0)
 
+/* (OpenTIMS) ctz(bits << (entry & 63)) == ctz(bits) + (entry & 63): the
+ * sentinel bit stays below bit 63 (at most 7 + 5 * 11 = 62). */
+#define HUF_4X1_DECODE_LAST_AND_RELOAD(_stream)                     \
+    do {                                                            \
+        U64 const index = bits[(_stream)] >> 53;                    \
+        U64 const ctz0 = ZSTD_countTrailingZeros64(bits[(_stream)]);\
+        U16 const entry = dtable[index];                            \
+        U64 const ctz = ctz0 + (entry & 0x3F);                      \
+        U64 const nbBits = ctz & 7;                                 \
+        U64 const nbBytes = ctz >> 3;                               \
+        op[(_stream)][4] = (BYTE)(entry >> 8);                      \
+        op[(_stream)] += 5;                                         \
+        ip[(_stream)] -= nbBytes;                                   \
+        bits[(_stream)] = MEM_read64(ip[(_stream)]) | 1;            \
+        bits[(_stream)] <<= nbBits;                                 \
+    } while (0)
+
         /* Manually unroll the loop because compilers don't consistently
          * unroll the inner loops, which destroys performance.
          */
@@ -15883,14 +15900,15 @@ void HUF_decompress4X1_usingDTable_internal_fast_c_loop(HUF_DecompressFastArgs* 
             HUF_4X_FOR_EACH_STREAM_WITH_VAR(HUF_4X1_DECODE_SYMBOL, 1);
             HUF_4X_FOR_EACH_STREAM_WITH_VAR(HUF_4X1_DECODE_SYMBOL, 2);
             HUF_4X_FOR_EACH_STREAM_WITH_VAR(HUF_4X1_DECODE_SYMBOL, 3);
-            HUF_4X_FOR_EACH_STREAM_WITH_VAR(HUF_4X1_DECODE_SYMBOL, 4);
-
-            /* Reload each of the 4 the bitstreams */
-            HUF_4X_FOR_EACH_STREAM(HUF_5X1_RELOAD_STREAM);
+            /* (OpenTIMS) The 5th symbol and the reload: the 5th shift would
+             * only feed the trailing-zero count, so count before it and add
+             * the symbol's length, off the shift->ctz dependency chain. */
+            HUF_4X_FOR_EACH_STREAM(HUF_4X1_DECODE_LAST_AND_RELOAD);
         } while (op[3] < olimit);
 
 #undef HUF_4X1_DECODE_SYMBOL
 #undef HUF_5X1_RELOAD_STREAM
+#undef HUF_4X1_DECODE_LAST_AND_RELOAD
     }
 
 _out:

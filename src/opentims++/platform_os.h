@@ -16,3 +16,7 @@
 #elif defined(_WIN32) || defined(_WIN64)
     #define OPENTIMS_WINDOWS
 #endif
+
+#if (defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86)) && !defined(_M_ARM64EC)
+    #define OPENTIMS_X86
+#endif

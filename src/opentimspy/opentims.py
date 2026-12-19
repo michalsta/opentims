@@ -39,6 +39,37 @@ all_columns_dtype = (np.uint32,) * 4 + (np.double,) * 3
 column_to_dtype = dict(zip(all_columns, all_columns_dtype))
 
 
+def _empty_arrays(specs):
+    """Uninitialised arrays, like np.empty, for the large outputs of extraction.
+
+    specs: (shape, dtype, order) per array. The memory does not come from
+    numpy's allocator: on Linux numpy marks large arrays for transparent huge
+    pages, and with the kernel's default settings writing to them then stalls
+    on defragmenting RAM whenever it is fragmented (2-6x slower extraction on
+    such a machine). Instead what happens follows opentimspy.set_huge_pages()
+    (by default: arrays marked only as far as free huge pages reach, and only
+    for extraction on up to 4 threads); the memory of dead arrays is kept for
+    reuse, up to a limit (see huge_page_plan in huge_pages.h and MappingCache
+    in opentims_pybind11.cpp). One pair of budgets for all of them.
+    """
+    mark, fill = opentimspy.opentimspy_cpp.huge_page_budgets()
+    arrays = []
+    for shape, dtype, order in specs:
+        shape = (shape,) if np.ndim(shape) == 0 else tuple(shape)
+        flat, hinted, filled = opentimspy.opentimspy_cpp.empty_array(
+            int(np.prod(shape, dtype=np.int64)), np.dtype(dtype), mark, fill
+        )
+        mark -= hinted
+        fill -= filled
+        arrays.append(flat.reshape(shape, order=order))
+    return arrays
+
+
+def _empty(shape, dtype, order="C"):
+    """One array from _empty_arrays."""
+    return _empty_arrays([(shape, dtype, order)])[0]
+
+
 def setup_opensource():
     """Set up open-source converters for m/z and ion mobility.
 
@@ -312,8 +343,19 @@ class OpenTIMS:
         """Return a dictionary of empty numpy arrays to be filled with raw data. Some are left empty and thus not filled."""
         self._check_columns(selected_columns)
 
+        selected = [
+            (col, dtype)
+            for col, dtype in zip(self.all_columns, self.all_columns_dtypes)
+            if col in selected_columns
+        ]
+        filled = dict(
+            zip(
+                (col for col, _ in selected),
+                _empty_arrays([(size, dtype, "C") for _, dtype in selected]),
+            )
+        )
         return {
-            col: np.empty(shape=size if col in selected_columns else 0, dtype=dtype)
+            col: filled[col] if col in filled else np.empty(0, dtype=dtype)
             for col, dtype in zip(self.all_columns, self.all_columns_dtypes)
         }
 
@@ -367,13 +409,18 @@ class OpenTIMS:
         frames = self._frame_ids(frames)
         try:
             size = self.peaks_per_frame_cnts(frames, convert=False)
+            own_arrays = not isinstance(columns, dict)
             arrays = (
-                self._sanitize_user_provided_arrays(size, columns, check=_sanitize)
-                if isinstance(columns, dict)
-                else self._get_empty_arrays(size, columns)
+                self._get_empty_arrays(size, columns)
+                if own_arrays
+                else self._sanitize_user_provided_arrays(size, columns, check=_sanitize)
             )
 
-            self.handle.extract_frames(frames, **arrays)  # packs arrays with data
+            # Our own arrays got their huge pages in _empty_arrays already;
+            # the caller's get them from the C++ core (see opentimspy.set_huge_pages).
+            self.handle.extract_frames(
+                frames, **arrays, huge_pages=not own_arrays
+            )  # packs arrays with data
         except RuntimeError as e:
             # C++ throws std::logic_error (mapped to RuntimeError by pybind11) when
             # no conversion method was set up before opening the handle.
@@ -401,6 +448,61 @@ class OpenTIMS:
         else:
             for fr in np.r_[frames]:
                 yield self.query(fr, columns)
+
+    def sum_intensity_in_tof_ranges(
+        self,
+        frames: FRAMES_TYPE,
+        tof_start: npt.ArrayLike,
+        tof_stop: npt.ArrayLike,
+        min_intensity: float = 0,
+    ) -> npt.NDArray[np.uint64]:
+        """Sum peak intensities within per-scan TOF ranges, frame by frame.
+
+        For every frame and every region, adds up the intensities of the frame's
+        peaks whose TOF lies in the region's half-open range for the peak's scan,
+        ``tof_start[region, scan] <= tof < tof_stop[region, scan]``. A range with
+        start >= stop is empty, so a region need not cover every scan. Regions are
+        summed independently and may overlap.
+
+        Each frame is decompressed once, for all regions, in C++ on the opentims
+        worker threads (see ``opentimspy.set_num_threads``), and no peak is stored:
+        much faster, and lighter on memory, than ``query`` followed by numpy. The
+        GIL is released meanwhile. Intensities are the ones ``query`` returns.
+
+        Args:
+            frames: frame ids, as for ``query``; may repeat. Frames are read in
+                the order given, so sorted ids read the file nearly sequentially.
+            tof_start, tof_stop: integer arrays of shape (regions, scans). The scan
+                axis must cover every scan of the requested frames (scans are
+                numbered from 0, so ``max_scan + 1`` columns always do).
+            min_intensity: peaks below this intensity are left out of the first
+                of the two sums returned. Intensities are whole numbers, so a
+                fractional value acts as the next whole number up.
+
+        Returns:
+            np.ndarray of uint64, shape (frames, regions, 2): ``[..., 0]`` sums the
+            peaks with intensity >= min_intensity, ``[..., 1]`` every peak in range.
+        """
+        frames = self._frame_ids(frames)
+        tof_start = np.asarray(tof_start)
+        tof_stop = np.asarray(tof_stop)
+        for name, bounds in (("tof_start", tof_start), ("tof_stop", tof_stop)):
+            if bounds.ndim != 2:
+                raise ValueError(f"{name} must be two-dimensional, (regions, scans); got shape {bounds.shape}.")
+            if not (np.issubdtype(bounds.dtype, np.integer) or bounds.dtype == np.bool_):
+                raise TypeError(f"{name} must hold integers (TOF indices), not {bounds.dtype}.")
+        if tof_start.shape != tof_stop.shape:
+            raise ValueError(f"tof_start and tof_stop must have the same shape; got {tof_start.shape} and {tof_stop.shape}.")
+        # TOF indices are uint32, so clipping to int64 never changes which peaks a range holds.
+        limit = np.iinfo(np.int64).max
+        tof_start, tof_stop = (
+            np.clip(b, 0, limit).astype(np.int64) if b.dtype == np.uint64 else b.astype(np.int64)
+            for b in (tof_start, tof_stop)
+        )
+        if not np.isfinite(min_intensity) or min_intensity < 0:
+            raise ValueError(f"min_intensity must be finite and nonnegative, not {min_intensity}.")
+        threshold = int(min(np.ceil(min_intensity), np.iinfo(np.uint64).max))
+        return self.handle.sum_intensity_in_tof_ranges(frames, tof_start, tof_stop, threshold)
 
     def __iter__(self):
         yield from self.query_iter()
@@ -492,8 +594,8 @@ class OpenTIMS:
         frames = self._frame_ids(frames)
         try:
             peaks_cnt = self.handle.no_peaks_in_frames(frames)
-            X = np.empty(shape=(peaks_cnt, 4), order="F", dtype=np.uint32)
-            self.handle.extract_frames(frames, X)
+            X = _empty((peaks_cnt, 4), np.uint32, order="F")
+            self.handle.extract_frames(frames, X, huge_pages=False)
             return X
         except IndexError:
             raise IndexError(
@@ -516,8 +618,8 @@ class OpenTIMS:
         if step == 0:
             raise RuntimeError("frame_arrays_slice: step must be > 0")
         peaks_cnt = self.handle.no_peaks_in_slice(start, stop, step)
-        X = np.empty(shape=(peaks_cnt, 4), order="F", dtype=np.uint32)
-        self.handle.extract_frames_slice(start, stop, step, X)
+        X = _empty((peaks_cnt, 4), np.uint32, order="F")
+        self.handle.extract_frames_slice(start, stop, step, X, huge_pages=False)
         return X
 
     def get_separate_frames(self, frame_ids, columns: COLUMNS_TYPE = all_columns):

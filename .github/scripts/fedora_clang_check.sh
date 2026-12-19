@@ -30,6 +30,11 @@ dnf install -y -q --setopt=install_weak_deps=False \
     readline-devel libcurl-devel bzip2-devel xz-devel pcre2-devel zlib-devel \
     libicu-devel libzstd-devel libuv-devel tidy devscripts-checkbashisms \
     glibc-langpack-en tzdata
+# The image ships zstd, which install leaves as it is while libzstd-devel pulls
+# a newer libzstd from updates; zstd refuses to run with another libzstd than
+# its own (1.5.7 against 1.6.0, from late 2026), so upgrade it to match.
+dnf upgrade -y -q --setopt=install_weak_deps=False zstd libzstd
+zstd --version
 echo "::endgroup::"
 
 # Only the compilers, headers and runtimes: the whole release unpacks to 12 GB.

@@ -8,9 +8,29 @@
 #include <pybind11/pybind11.h>
 #include <pybind11/numpy.h>
 #include <pybind11/stl.h>
+#include <algorithm>
+#include <cerrno>
 #include <cstdint>
+#include <cstdlib>
+#include <fstream>
+#include <limits>
+#include <mutex>
+#include <new>
+#include <optional>
+#include <sstream>
+#include <string>
+#include <system_error>
+#include <thread>
+#include <utility>
+#include <vector>
 #include "platform.h"
+#ifdef __linux__
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 #include "opentims_all.h"
+#include "simd_kernels.h"
+#include "huge_pages.h"
 
 namespace py = pybind11;
 using namespace pybind11::literals;
@@ -65,6 +85,178 @@ template<typename T> T* get_ptr(py::buffer& buf, const char* name, size_t min_si
         throw py::value_error(prefix + "is too small: holds " + std::to_string(info.size) + " elements, needs " + std::to_string(min_size));
     return static_cast<T*>(info.ptr);
 }
+
+// Output arrays of extraction (opentimspy.opentims._empty_arrays).
+//
+// On Linux numpy marks large allocations MADV_HUGEPAGE, and so does glibc's
+// malloc in some distributions (Fedora 45: glibc.malloc.hugetlb on by default).
+// Under the kernel's default defrag=madvise, the first touch of every huge page
+// of such memory compacts and reclaims RAM on the spot when no free huge page is
+// at hand: on fragmented memory a 2 GB query ran 2-6x slower for it, and evicted
+// cached files. So large arrays are mappings of their own, marked only as far as
+// free huge pages reach (huge_page_budgets), so that the mark never has to
+// compact; and only with 4 KiB base pages, where huge pages pay: with 2 MiB pages
+// random access to the arrays afterwards (fancy indexing, argsort) ran 1.25-1.5x
+// faster on x86-64, while with 16 KiB pages (Apple M1 under Asahi, 32 MiB huge
+// pages) filling them took twice as long and random access gained 10% at most.
+//
+// Two more things decide how fast the arrays fill:
+//
+// - Extraction threads write neighbouring frames, so several of them often
+//   touch the same 2 MiB of an array before it is backed. The kernel then
+//   allocates and zeroes a huge page for each of them before it checks which
+//   one gets mapped, and frees the others: in a 3.3 GB query with 8 threads,
+//   3.6 huge pages were zeroed for every one kept, and the faults took more
+//   time than the rest of the query. Columns that all start on a huge page
+//   boundary cross the next ones at the same peaks, and made it 4.4. So the
+//   part of an array that will get huge pages is populated here, before a
+//   threaded extraction, split between threads by whole huge pages
+//   (populate_huge_pages): the 8-thread query then took 0.41 s, against 0.66-0.71
+//   with numpy's arrays and 0.74-0.76 with aligned ones not filled. With 4
+//   threads, which raced far less, it was 3% slower than without filling.
+//   Unmarked 4 KiB pages beat both from 8 threads, though, and marking without
+//   filling won up to 4: so by default (HugePagesMode::Auto) arrays are marked
+//   only for up to 4 threads and never filled; filling is left to
+//   HugePagesMode::On and to enabled=always (see huge_pages.h).
+// - Queries of a few to tens of MiB in a loop: a fresh mapping faults in every
+//   page each time, where numpy's arrays came from malloc's heap, mostly already
+//   backed. So mappings of up to 32 MiB (malloc's largest heap allocation, as
+//   glibc maps larger ones afresh too) are kept when their arrays die, up to
+//   128 MiB in all, and reused (MappingCache). Extraction has written all of
+//   it, so it stays backed, and a mark on it makes no page fault again.
+
+// huge_page_size(), huge_page_plan(), hint_huge_pages() and populate_huge_pages()
+// are in huge_pages.h, which also says which of the above pays at which thread
+// count (HugePagesMode); they are shared with the core, which applies them to callers' own
+// output buffers too (prepare_output_columns).
+
+#ifdef __linux__
+// Mappings of dead output arrays, kept for the next ones (see the top of this
+// section). Thread-safe: arrays may die on any thread.
+class MappingCache
+{
+    std::mutex mutex;
+    std::vector<std::pair<void*, size_t>> kept; // oldest first
+    size_t total = 0;
+
+ public:
+    static constexpr size_t max_entry = size_t(32) << 20;
+    static constexpr size_t max_total = size_t(128) << 20;
+
+    // Never destroyed: arrays may outlive static destructors at exit.
+    static MappingCache& instance()
+    {
+        static MappingCache* cache = new MappingCache();
+        return *cache;
+    }
+
+    // The smallest kept mapping of len bytes or more, if it is at most twice
+    // that; {nullptr, 0} if none. Mappings of two huge pages or more are
+    // aligned to one, as allocate() makes them.
+    std::pair<void*, size_t> take(size_t len)
+    {
+        if(len > max_entry)
+            return {nullptr, 0};
+        std::lock_guard<std::mutex> lock(mutex);
+        size_t best = kept.size();
+        for(size_t ii = 0; ii < kept.size(); ii++)
+            if(kept[ii].second >= len && kept[ii].second / 2 <= len && (best == kept.size() || kept[ii].second < kept[best].second))
+                best = ii;
+        if(best == kept.size())
+            return {nullptr, 0};
+        const auto found = kept[best];
+        kept.erase(kept.begin() + best);
+        total -= found.second;
+        return found;
+    }
+
+    void put(void* data, size_t len)
+    {
+        if(len > max_entry)
+        {
+            munmap(data, len);
+            return;
+        }
+        std::lock_guard<std::mutex> lock(mutex);
+        kept.emplace_back(data, len);
+        total += len;
+        while(total > max_total)
+        {
+            munmap(kept.front().first, kept.front().second);
+            total -= kept.front().second;
+            kept.erase(kept.begin());
+        }
+    }
+
+    // Unmaps every kept mapping; returns the bytes they held.
+    size_t clear()
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        for(const auto& m : kept)
+            munmap(m.first, m.second);
+        kept.clear();
+        const size_t held = total;
+        total = 0;
+        return held;
+    }
+};
+#endif
+
+// Memory for an output array. Blocks of 4 MiB or more are mappings of their
+// own, so that neither numpy's nor malloc's huge page mark reaches them, and so
+// that a mark of ours stays with memory that is already backed (on the malloc
+// heap it would reach memory that later allocations fault in). Blocks of two
+// huge pages or more are aligned to a huge page, so that all of them may be
+// backed by huge pages.
+struct OutputBlock
+{
+    void* data;
+    size_t mapped; // 0: from std::malloc
+    bool reused;   // a kept mapping, already backed
+
+    static OutputBlock* allocate(size_t nbytes)
+    {
+#ifdef __linux__
+        const size_t hp = huge_page_size();
+        const size_t page = base_page_size();
+        if(nbytes >= (size_t(4) << 20) && nbytes <= std::numeric_limits<size_t>::max() - 2 * hp)
+        {
+            const size_t align = nbytes >= 2 * hp ? hp : page;
+            const size_t len = (nbytes + align - 1) & ~(align - 1);
+            const auto kept = MappingCache::instance().take(len);
+            if(kept.first != nullptr)
+                return new OutputBlock{kept.first, kept.second, true};
+            const size_t slack = align - page; // extra mapped so that an aligned start exists
+            void* p = mmap(nullptr, len + slack, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if(p == MAP_FAILED)
+                throw std::bad_alloc();
+            const uintptr_t raw = reinterpret_cast<uintptr_t>(p);
+            const uintptr_t aligned = (raw + align - 1) & ~(align - 1);
+            if(aligned > raw)
+                munmap(p, aligned - raw);
+            if(raw + len + slack > aligned + len)
+                munmap(reinterpret_cast<void*>(aligned + len), raw + len + slack - (aligned + len));
+            return new OutputBlock{reinterpret_cast<void*>(aligned), len, false};
+        }
+#endif
+        void* p = std::malloc((std::max)(nbytes, size_t(1)));
+        if(p == nullptr)
+            throw std::bad_alloc();
+        return new OutputBlock{p, 0, false};
+    }
+
+    static void release(void* block)
+    {
+        OutputBlock* b = static_cast<OutputBlock*>(block);
+#ifdef __linux__
+        if(b->mapped != 0)
+            MappingCache::instance().put(b->data, b->mapped);
+        else
+#endif
+            std::free(b->data);
+        delete b;
+    }
+};
 
 template<typename T>
 std::unique_ptr<T*[]> extract_ptrs(std::vector<py::array_t<T> >& V, size_t size)
@@ -215,13 +407,16 @@ PYBIND11_MODULE(opentimspy_cpp, m) {
             })
         .def("no_peaks_in_slice", &TimsDataHandle::no_peaks_in_slice)
         .def("extract_frames",
-            [](TimsDataHandle& dh, const input_array<uint32_t>& frames, py::buffer& result_b)
+            [](TimsDataHandle& dh, const input_array<uint32_t>& frames, py::buffer& result_b, bool huge_pages)
             {
                 const size_t n = dh.no_peaks_in_frames(frames.data(), frames.size());
+                std::optional<ScopedNoOutputHugePages> no_huge_pages;
+                if(!huge_pages)
+                    no_huge_pages.emplace();
                 dh.extract_frames(frames.data(),
                                   frames.size(),
                                   get_ptr<uint32_t>(result_b, "result", 4 * n, false, true));
-            })
+            }, py::arg("frames"), py::arg("result"), py::arg("huge_pages") = true)
         .def("extract_frames",
             [](
                 TimsDataHandle& dh,
@@ -232,9 +427,13 @@ PYBIND11_MODULE(opentimspy_cpp, m) {
                 py::buffer& intensities,
                 py::buffer& mzs,
                 py::buffer& inv_ion_mobilities,
-                py::buffer& retention_times)
+                py::buffer& retention_times,
+                bool huge_pages)
                 {
                     const size_t n = dh.no_peaks_in_frames(frames.data(), frames.size());
+                    std::optional<ScopedNoOutputHugePages> no_huge_pages;
+                    if(!huge_pages)
+                        no_huge_pages.emplace();
                     dh.extract_frames(
                         frames.data(),
                         frames.size(),
@@ -254,14 +453,18 @@ PYBIND11_MODULE(opentimspy_cpp, m) {
             py::arg("intensity"),
             py::arg("mz"),
             py::arg("inv_ion_mobility"),
-            py::arg("retention_time")
+            py::arg("retention_time"),
+            py::arg("huge_pages") = true
         )
         .def("extract_frames_slice",
-            [](TimsDataHandle& dh, size_t start, size_t end, size_t step, py::buffer& result_b)
+            [](TimsDataHandle& dh, size_t start, size_t end, size_t step, py::buffer& result_b, bool huge_pages)
             {
                 const size_t n = dh.no_peaks_in_slice(start, end, step);
+                std::optional<ScopedNoOutputHugePages> no_huge_pages;
+                if(!huge_pages)
+                    no_huge_pages.emplace();
                 dh.extract_frames_slice(start, end, step, get_ptr<uint32_t>(result_b, "result", 4 * n, false, true));
-            })
+            }, py::arg("start"), py::arg("end"), py::arg("step"), py::arg("result"), py::arg("huge_pages") = true)
         .def("extract_frames_slice",
             [](
             TimsDataHandle& dh,
@@ -274,9 +477,13 @@ PYBIND11_MODULE(opentimspy_cpp, m) {
             py::buffer& intensities,
             py::buffer& mzs,
             py::buffer& inv_ion_mobilities,
-            py::buffer& retention_times)
+            py::buffer& retention_times,
+            bool huge_pages)
             {
             const size_t n = dh.no_peaks_in_slice(start, end, step);
+            std::optional<ScopedNoOutputHugePages> no_huge_pages;
+            if(!huge_pages)
+                no_huge_pages.emplace();
             dh.extract_frames_slice(
                 start,
                 end,
@@ -299,7 +506,40 @@ PYBIND11_MODULE(opentimspy_cpp, m) {
             py::arg("intensity"),
             py::arg("mz"),
             py::arg("inv_ion_mobility"),
-            py::arg("retention_time")
+            py::arg("retention_time"),
+            py::arg("huge_pages") = true
+        )
+        .def("sum_intensity_in_tof_ranges",
+            [](
+                TimsDataHandle& dh,
+                const input_array<uint32_t>& frames,
+                const input_array<int64_t>& tof_start,
+                const input_array<int64_t>& tof_stop,
+                uint64_t min_intensity)
+            {
+                if(frames.ndim() != 1)
+                    throw py::value_error("frames must be one-dimensional");
+                if(tof_start.ndim() != 2 || tof_stop.ndim() != 2)
+                    throw py::value_error("tof_start and tof_stop must be two-dimensional: (regions, scans)");
+                if(tof_start.shape(0) != tof_stop.shape(0) || tof_start.shape(1) != tof_stop.shape(1))
+                    throw py::value_error("tof_start and tof_stop must have the same shape");
+                const size_t n_frames = frames.shape(0);
+                const size_t n_regions = tof_start.shape(0);
+                const size_t n_scans = tof_start.shape(1);
+                py::array_t<uint64_t> result({n_frames, n_regions, size_t(2)});
+                uint64_t* out = result.mutable_data();
+                {
+                    py::gil_scoped_release release;
+                    dh.sum_intensity_in_tof_ranges(frames.data(), n_frames,
+                                                   tof_start.data(), tof_stop.data(),
+                                                   n_regions, n_scans, min_intensity, out);
+                }
+                return result;
+            },
+            py::arg("frames"),
+            py::arg("tof_start"),
+            py::arg("tof_stop"),
+            py::arg("min_intensity")
         )
         .def("extract_separate_frames", &extract_separate_frames)
         .def("per_frame_TIC",
@@ -365,6 +605,80 @@ PYBIND11_MODULE(opentimspy_cpp, m) {
         )
         ;
 
+    // An uninitialised 1D array, like np.empty, but not from numpy's allocator,
+    // how many of its bytes were marked for transparent huge pages, and how many
+    // were populated with them: see huge_page_plan() in huge_pages.h. A reused mapping
+    // takes neither budget.
+    m.def("empty_array", [](size_t n, const py::dtype& dt, size_t hint_budget, size_t fill_budget)
+                                {
+                                    const size_t itemsize = static_cast<size_t>(dt.itemsize());
+                                    if(itemsize != 0 && n > std::numeric_limits<size_t>::max() / itemsize)
+                                        throw std::bad_alloc();
+                                    const size_t nbytes = n * itemsize;
+                                    // Planned, not current: between extractions a Bruker threading manager
+                                    // says 1 thread (see get_no_opentims_threads_planned()).
+                                    const size_t threads = ThreadingManager::get_instance().get_no_opentims_threads_planned();
+                                    OutputBlock* block;
+                                    size_t hinted = 0, filled = 0;
+                                    {
+                                        py::gil_scoped_release nogil;
+                                        block = OutputBlock::allocate(nbytes);
+                                        if(!block->reused)
+                                        {
+                                            hinted = hint_huge_pages(block->data, nbytes, hint_budget);
+                                            // Marked memory is filled as far as it is marked; with
+                                            // enabled=always (no hint budget), all memory may be. Only
+                                            // for threaded extraction: one thread races with nobody, and
+                                            // its faults cost a little less than filling separately.
+                                            if(threads > 1)
+                                                filled = populate_huge_pages(block->data, nbytes,
+                                                                             hint_budget == 0 ? fill_budget : (std::min)(fill_budget, hinted),
+                                                                             threads);
+                                        }
+                                    }
+                                    py::capsule owner(block, &OutputBlock::release);
+                                    return py::make_tuple(py::array(dt, {static_cast<py::ssize_t>(n)}, {static_cast<py::ssize_t>(itemsize)}, block->data, owner),
+                                                          hinted, filled);
+                                }, py::arg("n"), py::arg("dtype"), py::arg("hint_budget") = 0, py::arg("fill_budget") = 0);
+    // The (mark, fill) plan for an extraction now, in the current mode and with
+    // the current number of threads (huge_page_plan()).
+    m.def("huge_page_budgets", []() {
+        const auto b = huge_page_plan(ThreadingManager::get_instance().get_no_opentims_threads_planned());
+        return py::make_tuple(b.mark, b.fill); });
+    m.def("huge_page_plan_from", [](const std::string& mode, const std::string& enabled, const std::string& defrag,
+                                    const std::string& buddyinfo, size_t threads, size_t page_size, size_t huge_size)
+                                 {
+                                     const auto b = huge_page_plan_from(parse_huge_pages_mode(mode, HugePagesMode::Auto),
+                                                                        enabled, defrag, buddyinfo, threads, page_size, huge_size);
+                                     return py::make_tuple(b.mark, b.fill);
+                                 }, py::arg("mode"), py::arg("enabled"), py::arg("defrag"), py::arg("buddyinfo"), py::arg("threads"),
+          py::arg("page_size") = 4096, py::arg("huge_size") = size_t(2) << 20);
+    m.def("huge_page_budgets_from", [](const std::string& enabled, const std::string& defrag, const std::string& buddyinfo,
+                                       size_t page_size, size_t huge_size)
+                                    {
+                                        const auto b = huge_page_budgets_from(enabled, defrag, buddyinfo, page_size, huge_size);
+                                        return py::make_tuple(b.mark, b.fill);
+                                    }, py::arg("enabled"), py::arg("defrag"), py::arg("buddyinfo"),
+          py::arg("page_size") = 4096, py::arg("huge_size") = size_t(2) << 20);
+    // Unmap the kept mappings of dead output arrays (see MappingCache); returns the bytes they held.
+    m.def("release_kept_memory", []()
+                                {
+#ifdef __linux__
+                                    return MappingCache::instance().clear();
+#else
+                                    return size_t(0);
+#endif
+                                });
+    m.def("huge_page_size", []() { return huge_page_size(); });
+    m.def("set_huge_pages_mode", [](const std::string& mode)
+                                 {
+                                     // Valid names parse the same whatever the fallback.
+                                     if(parse_huge_pages_mode(mode, HugePagesMode::Off) != parse_huge_pages_mode(mode, HugePagesMode::On))
+                                         throw py::value_error("huge pages mode must be 'auto', 'on' or 'off', not '" + mode + "'");
+                                     set_huge_pages_mode(parse_huge_pages_mode(mode, HugePagesMode::Auto));
+                                 }, py::arg("mode"));
+    m.def("huge_pages_mode", []() { return std::string(huge_pages_mode_name(huge_pages_mode())); });
+
     m.def("setup_bruker_so", [](const std::string& path)
                                 {
                                     setup_bruker(path);
@@ -378,6 +692,24 @@ PYBIND11_MODULE(opentimspy_cpp, m) {
     m.def("set_num_threads", [](size_t n)
                                 {
                                     ThreadingManager::get_instance().set_num_threads(n);
+                                });
+    m.def("simd_level", []()
+                                {
+                                    const opentims_simd::DecodeKernels& k = opentims_simd::decode_kernels();
+                                    return py::make_tuple(std::string(opentims_simd::simd_level_name(opentims_simd::current_simd_level())),
+                                                          std::string(k.name), k.lanes);
+                                });
+    m.def("simd_levels_available", []()
+                                {
+                                    std::vector<std::string> names;
+                                    for(int l = 0; l < opentims_simd::SIMD_LEVEL_COUNT; l++)
+                                        if(opentims_simd::simd_level_available(static_cast<opentims_simd::SimdLevel>(l)))
+                                            names.emplace_back(opentims_simd::simd_level_name(static_cast<opentims_simd::SimdLevel>(l)));
+                                    return names;
+                                });
+    m.def("set_simd_level", [](const std::string& name)
+                                {
+                                    return opentims_simd::set_simd_level(opentims_simd::simd_level_from_name(name.c_str()));
                                 });
     m.def("setup_sqlite_so", []([[maybe_unused]] const std::string& path)
                                 {

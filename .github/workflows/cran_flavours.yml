@@ -1,17 +1,30 @@
 name: CRAN flavours
 
-# R CMD check --as-cran on Linux setups that mirror CRAN's r-devel machines
-# and additional-issue checks, which r_check.yml's runners do not:
+# R CMD check --as-cran on setups that mirror CRAN's own check machines,
+# which r_check.yml's runners do not:
 # - fedora-clang: CRAN's r-devel-linux-x86_64-fedora-clang, rebuilt from its
 #   published recipe by .github/scripts/fedora_clang_check.sh (libc++);
 # - R-hub's images (https://github.com/r-hub/containers) for fedora-gcc,
-#   debian-clang and the sanitizer and valgrind checks.
-# Slow, so it runs weekly, on release (publish.yml calls it), by hand, and
-# when this workflow or its script changes.
+#   debian-clang and the sanitizer and valgrind checks;
+# - Rocker's r-devel-san (CRAN's memtests UBSan flags);
+# - macOS with CRAN's R and CRAN's static libraries from its macOS recipes.
+# Slow, so it runs on pull requests that touch what the R package builds,
+# weekly (only if the commit changed since the last scheduled run, or was
+# last checked 28 days ago or more), on release (publish.yml calls it), by
+# hand, and when this workflow or its script changes -- not on ordinary
+# pushes. Why each job exists: .github/workflows/README.md.
 
 on:
   push:
     paths:
+      - '.github/workflows/cran_flavours.yml'
+      - '.github/scripts/fedora_clang_check.sh'
+  pull_request:
+    paths:
+      - 'src/opentimsr/**'
+      - 'src/opentims\+\+/**'
+      - 'pytest/test.d/**'
+      - 'CHANGELOG.md'
       - '.github/workflows/cran_flavours.yml'
       - '.github/scripts/fedora_clang_check.sh'
   schedule:
@@ -25,10 +38,66 @@ on:
         default: ''
 
 jobs:
+  changed:
+    # A scheduled run checks only if the commit differs from the last
+    # scheduled run that completed (succeeded or failed), or if no scheduled
+    # run has actually checked it (its build job ran) in the last 28 days, so
+    # that changes on CRAN's side (R-devel, compilers, R-hub images) still
+    # surface. Every other trigger always checks. No permissions are declared,
+    # so that publish.yml can call this workflow whatever it grants: the runs
+    # are read with the token if it may, else anonymously (the repository is
+    # public), and if neither works the checks run.
+    name: Changed since the last scheduled run
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.check.outputs.run }}
+    steps:
+      - id: check
+        env:
+          EVENT: ${{ github.event_name }}
+          TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.run_id }}
+          SHA: ${{ github.sha }}
+          MAX_AGE_DAYS: 28
+        run: |
+          decide() { echo "$2"; echo "run=$1" >> "$GITHUB_OUTPUT"; exit 0; }
+          [ "$EVENT" = schedule ] || decide true "Not a scheduled run: checking."
+          api() {
+            for auth in "Authorization: Bearer $TOKEN" ""; do
+              curl -fsSL ${auth:+-H "$auth"} -H "Accept: application/vnd.github+json" \
+                "https://api.github.com/repos/$GITHUB_REPOSITORY/$1" && return 0
+            done
+            return 1
+          }
+          runs=$(api "actions/workflows/cran_flavours.yml/runs?event=schedule&status=completed&per_page=30") ||
+            decide true "Could not read the earlier runs: checking."
+          # Earlier completed scheduled runs, newest first: id, commit, start.
+          prev=$(printf '%s' "$runs" | jq -r --arg id "$RUN_ID" '.workflow_runs[]
+            | select(.id != ($id | tonumber) and (.conclusion == "success" or .conclusion == "failure"))
+            | "\(.id) \(.head_sha) \(.run_started_at)"')
+          last_sha=$(printf '%s\n' "$prev" | awk 'NR == 1 { print $2 }')
+          [ "$last_sha" = "$SHA" ] ||
+            decide true "Last scheduled run: ${last_sha:-none}; this commit: $SHA. Checking."
+          # The same commit: when did a scheduled run last check it for real?
+          while read -r id sha started; do
+            [ "$sha" = "$SHA" ] || break
+            jobs=$(api "actions/runs/$id/jobs") || decide true "Could not read run $id's jobs: checking."
+            ran=$(printf '%s' "$jobs" | jq '[.jobs[] | select(.name == "Build source tarball" and .conclusion != "skipped")] | length')
+            if [ "$ran" -gt 0 ]; then
+              age=$(( ($(date +%s) - $(date -d "$started" +%s)) / 86400 ))
+              [ "$age" -lt "$MAX_AGE_DAYS" ] ||
+                decide true "Unchanged, but last checked $age days ago (run $id): checking."
+              decide false "Unchanged since run $id, which checked it $age days ago: skipping the checks."
+            fi
+          done <<< "$prev"
+          decide true "No earlier scheduled run checked this commit: checking."
+
   build:
     # Same as in r_check.yml; a separate artifact name, since publish.yml runs
     # both workflows and collects opentimsr-* artifacts for the release.
     name: Build source tarball
+    needs: changed
+    if: needs.changed.outputs.run == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -155,4 +224,160 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: check-${{ matrix.flavour }}
+          path: check
+
+  r_devel_san:
+    # R-devel built with gcc -fsanitize=undefined,bounds-strict, the flags of
+    # CRAN's memtests (https://www.stats.ox.ac.uk/pub/bdr/memtests/README.txt);
+    # R-hub's gcc-asan lacks bounds-strict. The instrumented R is RD.
+    name: r-devel-san (Rocker)
+    needs: build
+    runs-on: ubuntu-latest
+    container: rocker/r-devel-san:latest
+    timeout-minutes: 120
+    env:
+      _R_CHECK_CRAN_INCOMING_REMOTE_: false
+      UBSAN_OPTIONS: print_stacktrace=1
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: cran-flavours-tarball
+
+      - name: System packages
+        # libuv: fs (needed by testthat) builds against it. devscripts:
+        # checkbashisms, without which --as-cran warns.
+        run: apt-get update && apt-get install -y --no-install-recommends libzstd-dev libuv1-dev pandoc tidy devscripts
+
+      # From source, so the dependencies are built with RD's sanitizer flags.
+      - name: Dependencies
+        run: |
+          tar xzf opentimsr_*.tar.gz opentimsr/DESCRIPTION
+          RDscript - opentimsr/DESCRIPTION <<'EOF'
+          d <- read.dcf(commandArgs(TRUE)[1], c("Imports", "LinkingTo", "Suggests"))
+          pkgs <- trimws(sub("\\(.*", "", unlist(strsplit(d[!is.na(d)], ","))))
+          pkgs <- setdiff(unique(pkgs), rownames(installed.packages(priority = "base")))
+          install.packages(pkgs, repos = "https://cloud.r-project.org", Ncpus = parallel::detectCores())
+          missing <- pkgs[!vapply(pkgs, requireNamespace, logical(1), quietly = TRUE)]
+          if (length(missing)) stop("not installed: ", paste(missing, collapse = ", "))
+          EOF
+
+      # Like rcmdcheck's error_on = "warning" in the other jobs: NOTEs pass.
+      - name: Check tarball
+        run: |
+          mkdir check
+          cd check
+          RD CMD check --as-cran --no-manual ../opentimsr_*.tar.gz || true
+          status="$(grep '^Status:' opentimsr.Rcheck/00check.log || echo 'Status: no result')"
+          echo "$status"
+          if echo "$status" | grep -Eq 'ERROR|WARNING|no result'; then
+            exit 1
+          fi
+
+      - name: Look for sanitizer reports
+        run: |
+          if grep -rEn --include='*.Rout*' 'runtime error:|SUMMARY: UndefinedBehaviorSanitizer' check; then
+            echo "::error::Sanitizer errors in the test output"
+            exit 1
+          fi
+
+      - name: Upload check results
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: check-r-devel-san
+          path: check
+
+  macos:
+    # CRAN's macOS check and binary machines: CRAN's R, with system libraries
+    # from CRAN's macOS recipes (https://github.com/R-macos/recipes, CRAN.md):
+    # static, under /opt/R/<arch>. r_check.yml's macOS jobs use Homebrew's
+    # zstd instead, as users installing from source do.
+    name: macOS ${{ matrix.config.arch }} / R ${{ matrix.config.r }}
+    needs: build
+    runs-on: ${{ matrix.config.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        # CRAN checks r-release and r-oldrel on both architectures; the
+        # macOS builder also offers r-devel (arm64).
+        config:
+          - {os: macos-latest, arch: arm64, r: release}
+          - {os: macos-latest, arch: arm64, r: oldrel}
+          - {os: macos-latest, arch: arm64, r: devel}
+          - {os: macos-15-intel, arch: x86_64, r: release}
+          - {os: macos-15-intel, arch: x86_64, r: oldrel}
+    env:
+      _R_CHECK_CRAN_INCOMING_REMOTE_: false
+
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: cran-flavours-tarball
+
+      - uses: r-lib/actions/setup-r@v2
+        with:
+          r-version: ${{ matrix.config.r }}
+
+      - uses: r-lib/actions/setup-pandoc@v2
+
+      - name: Extract DESCRIPTION for dependency resolution
+        run: tar xzf opentimsr_*.tar.gz opentimsr/DESCRIPTION
+
+      - uses: r-lib/actions/setup-r-dependencies@v2
+        with:
+          working-directory: opentimsr
+          extra-packages: any::rcmdcheck
+          needs: check
+
+      # Homebrew's zstd and pkg-config stay installed (the runner's own tools
+      # use them), but CRAN's pkg-config comes first and searches only
+      # /opt/R/<arch>, as on CRAN's machines.
+      - name: zstd and pkg-config from CRAN's macOS recipes
+        run: |
+          sudo Rscript -e 'source("https://mac.R-project.org/bin/install.R"); install.libs(c("zstd", "pkgconfig"))'
+          prefix="/opt/R/${{ matrix.config.arch }}"
+          ls -l "$prefix"/lib/libzstd* "$prefix"/bin/pkg-config
+          echo "$prefix/bin" >> "$GITHUB_PATH"
+          echo "PKG_CONFIG_PATH=$prefix/lib/pkgconfig:/usr/lib/pkgconfig" >> "$GITHUB_ENV"
+
+      # --as-cran warns without it; the Intel image lacks it (arm64 has it).
+      - name: checkbashisms
+        run: command -v checkbashisms || brew install checkbashisms
+
+      - name: Check tarball
+        shell: Rscript {0}
+        run: |
+          rcmdcheck::rcmdcheck(
+            Sys.glob("opentimsr_*.tar.gz"),
+            args = c("--as-cran", "--no-manual"),
+            error_on = "warning",
+            check_dir = "check"
+          )
+
+      # CRAN's binaries carry no dependency on a zstd dylib: it must have been
+      # linked statically from /opt/R/<arch>, and nothing from Homebrew used.
+      - name: zstd came from CRAN's recipes
+        run: |
+          grep -E 'Using ZSTD_(CFLAGS|LIBS)' check/opentimsr.Rcheck/00install.out
+          so=check/opentimsr.Rcheck/opentimsr/libs/opentimsr.so
+          otool -L "$so"
+          if otool -L "$so" | grep -q zstd; then
+            echo "::error::opentimsr.so links a zstd dylib; CRAN's builds link it statically"
+            exit 1
+          fi
+          if grep -n homebrew check/opentimsr.Rcheck/00install.out; then
+            echo "::error::The build used Homebrew"
+            exit 1
+          fi
+
+      - name: Upload check results
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: check-macos-${{ matrix.config.arch }}-r${{ matrix.config.r }}
           path: check

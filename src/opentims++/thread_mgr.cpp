@@ -66,6 +66,11 @@ void ThreadingManager::set_num_threads(size_t n)
     signal_threads_changed();
 }
 
+size_t ThreadingManager::get_no_opentims_threads_planned() const
+{
+    return n_threads * io_overhead;
+}
+
 /*
  * DefaultThreadingManager
  */

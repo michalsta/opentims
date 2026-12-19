@@ -206,3 +206,69 @@ def test_whole_float_frames_accepted(ot):
 
 def test_empty_frame_list(ot):
     assert len(ot.query([], columns="tof")["tof"]) == 0
+
+
+# --- output arrays allocated outside numpy (opentimspy.opentims._empty) ---
+
+def test_query_outputs_are_ordinary_arrays(ot):
+    D = ot.query()
+    n = ot.peaks_per_frame_cnts(np.arange(ot.min_frame, ot.max_frame + 1), convert=False)
+    for col, arr in D.items():
+        assert arr.shape == (n,)
+        assert arr.flags.c_contiguous and arr.flags.writeable and arr.flags.aligned
+    D["tof"][:] = 7  # writable memory, really
+    assert np.all(D["tof"] == 7)
+
+def test_frame_arrays_match_query(ot):
+    frames = np.arange(ot.min_frame, ot.max_frame + 1)
+    X = ot.frame_arrays(frames)
+    S = ot.frame_arrays_slice(slice(None, None))
+    D = ot.query(frames, ("frame", "scan", "tof", "intensity"))
+    for M in (X, S):
+        assert M.flags.f_contiguous and M.flags.writeable and M.dtype == np.uint32
+        for i, col in enumerate(("frame", "scan", "tof", "intensity")):
+            assert np.array_equal(M[:, i], D[col])
+
+@pytest.mark.parametrize("shape, order", [(0, "C"), (5, "C"), ((0, 4), "F"), ((3, 4), "F")])
+def test_empty_helper_shapes(shape, order):
+    from opentimspy.opentims import _empty
+    for dtype in (np.uint32, np.double):
+        A = _empty(shape, dtype, order=order)
+        assert A.shape == ((shape,) if np.ndim(shape) == 0 else shape)
+        assert A.dtype == dtype and A.flags.writeable
+        assert A.flags.f_contiguous if order == "F" else A.flags.c_contiguous
+        assert A.base is not None  # a view of the malloc'd buffer, not a numpy-allocated copy
+
+def test_empty_helper_frees_memory():
+    resource = pytest.importorskip("resource")
+    from opentimspy.opentims import _empty
+    import sys
+    scale = 1 if sys.platform == "darwin" else 1024  # ru_maxrss: bytes on macOS, KiB elsewhere
+    before = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * scale
+    for _ in range(64):
+        A = _empty(32 << 20, np.uint8)
+        A[:] = 1  # touch every page
+        del A
+    grown = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * scale - before
+    assert grown < 512 << 20, f"peak RSS grew by {grown >> 20} MiB: freed memory is not returned"
+
+
+def test_simd_levels_give_identical_results():
+    import opentimspy
+    levels = opentimspy.simd_levels_available()
+    assert levels[0] == "baseline"
+    saved = opentimspy.simd_level()[0]
+    try:
+        results = {}
+        for level in levels:
+            assert opentimspy.set_simd_level(level)
+            assert opentimspy.simd_level()[0] == level
+            with OpenTIMS(data_path) as D:
+                X = D.query(D.frames["Id"], columns=("frame", "scan", "tof", "intensity"))
+            results[level] = X
+        for level in levels[1:]:
+            for col in ("frame", "scan", "tof", "intensity"):
+                assert np.array_equal(results[level][col], results["baseline"][col]), (level, col)
+        assert not opentimspy.set_simd_level("no-such-level")
+    finally:
+        opentimspy.set_simd_level(saved)

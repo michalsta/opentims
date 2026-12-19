@@ -1,0 +1,89 @@
+name: Rust tests
+
+on:
+    push:
+        branches:
+            - ci-test
+            - main
+            - master
+            - devel
+            - tests
+            - opentimsrust
+    workflow_call:
+        inputs:
+            ref:
+                description: Git ref to test (default the triggering commit)
+                type: string
+                default: ''
+    workflow_dispatch:
+
+jobs:
+  # The Rust bindings (src/opentimsrust) on the platforms the Python wheels target.
+  rust_tests:
+    name: ${{ matrix.os }}${{ matrix.features && format(' / {0}', matrix.features) || '' }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, macos-15-intel, windows-latest, windows-11-arm]
+        features: ['']
+        include:
+          # System SQLite and zstd instead of building them.
+          - os: ubuntu-latest
+            features: --no-default-features --features system-zstd
+    defaults:
+      run:
+        working-directory: src/opentimsrust
+    steps:
+      # The crate reaches the core and the test data through symlinks.
+      - name: Keep symlinks on Windows
+        if: runner.os == 'Windows'
+        working-directory: .
+        run: git config --global core.symlinks true
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.ref }}
+      - name: System libraries
+        if: matrix.features != ''
+        working-directory: .
+        run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev libzstd-dev
+      - name: Toolchain
+        working-directory: .
+        run: rustup update stable && rustup default stable && rustup component add clippy
+      - name: Build
+        run: cargo build --all-targets ${{ matrix.features }}
+      - name: Test
+        run: cargo test ${{ matrix.features }}
+      - name: Clippy
+        run: cargo clippy --all-targets ${{ matrix.features }} -- -D warnings
+      - name: Package
+        if: matrix.features == ''
+        run: cargo package --allow-dirty
+
+  # The oldest Rust the crate claims (rust-version in Cargo.toml). Dependencies are
+  # resolved to versions that support it; libsqlite3-sys is held at 0.28, the
+  # newest whose code still compiles there (later ones need Rust 1.77 or newer
+  # whatever their rust-version says), which the crate's wide range allows.
+  msrv:
+    name: MSRV
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: src/opentimsrust
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.ref }}
+      - name: Toolchains
+        working-directory: .
+        run: |
+          msrv="$(sed -n 's/^rust-version *= *"\(.*\)"/\1/p' src/opentimsrust/Cargo.toml)"
+          echo "MSRV=$msrv" >> "$GITHUB_ENV"
+          rustup update stable
+          rustup toolchain install "$msrv" --profile minimal
+      - name: Resolve dependencies for the MSRV
+        run: |
+          CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback cargo +stable generate-lockfile
+          cargo +stable update -p libsqlite3-sys --precise 0.28.0
+      - name: Test
+        run: cargo +"$MSRV" test --locked

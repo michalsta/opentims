@@ -60,6 +60,12 @@ typedef void (*unshuffle_pairs_fn)(uint32_t* deltas, uint32_t* intensities,
     TimsFrame::correct_intensity. */
 typedef void (*correct_fn)(uint32_t* v, std::size_t n, double correction);
 
+//! unshuffle_pairs, then correct on the intensities, in one pass: the same
+//! output, without storing the uncorrected intensities first.
+typedef void (*unshuffle_correct_fn)(uint32_t* deltas, uint32_t* intensities,
+                                     const char* b0, const char* b1, const char* b2, const char* b3,
+                                     std::size_t n, double correction);
+
 //! mz[i] = (intercept + slope * tofs[i])^2, the open-source TOF to m/z
 //! conversion: multiply and add not fused, so the same bits at every level.
 typedef void (*tof_to_mz_fn)(double* mz, const uint32_t* tofs, std::size_t n, double intercept, double slope);
@@ -89,6 +95,7 @@ struct DecodeKernels {
     unshuffle_fn       unshuffle;
     unshuffle_pairs_fn unshuffle_pairs;
     correct_fn         correct_intensities;
+    unshuffle_correct_fn unshuffle_correct;
     tof_to_mz_fn       tof_to_mz;
     tof_to_mz_f64_fn   tof_to_mz_f64;
     scan_to_im_fn      scan_to_im;

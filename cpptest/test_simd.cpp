@@ -178,6 +178,45 @@ TEST(Simd, CorrectionMatchesDefinition)
     }
 }
 
+TEST(Simd, UnshuffleCorrectMatchesTheTwoKernels)
+{
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const double inf = std::numeric_limits<double>::infinity();
+    const double factors[] = {1.0, 100.0 / 100.008, 100.0 / 99.9, 0.5, 2.0, 3.7, 1e10,
+                              0.0, -1.0, nan, inf, -inf, 4294967295.0 / 1e6};
+    std::mt19937 rng(13579);
+    for(SimdLevel l : available_levels())
+    {
+        LevelGuard guard;
+        ASSERT_TRUE(set_simd_level(l));
+        const DecodeKernels& k = decode_kernels();
+        for(double c : factors)
+            for(size_t n : kLengths)
+                for(size_t offset = 0; offset < 4; offset += 3)
+                {
+                    const size_t words = 2 * n + offset;
+                    std::vector<char> planes(4 * words);
+                    for(char& ch : planes)
+                        ch = static_cast<char>(rng());
+                    char* b[4];
+                    for(int p = 0; p < 4; p++)
+                        b[p] = planes.data() + p * words + offset;
+                    // Real-sized intensities mostly (top planes zero), some of any size.
+                    for(size_t i = 0; i < n; i++)
+                        if(rng() % 4 != 0)
+                            b[3][2 * i + 1] = b[2][2 * i + 1] = 0;
+                    std::vector<uint32_t> d(n + 1, 0xdeadbeef), v(n + 1, 0xdeadbeef);
+                    std::vector<uint32_t> ed(n + 1, 0xdeadbeef), ev(n + 1, 0xdeadbeef);
+                    k.unshuffle_correct(d.data(), v.data(), b[0], b[1], b[2], b[3], n, c);
+                    baseline_kernels().unshuffle_pairs(ed.data(), ev.data(), b[0], b[1], b[2], b[3], n);
+                    for(size_t i = 0; i < n; i++)
+                        ev[i] = reference_correct(ev[i], c);
+                    ASSERT_EQ(d, ed) << simd_level_name(l) << " c=" << c << " n=" << n;
+                    ASSERT_EQ(v, ev) << simd_level_name(l) << " c=" << c << " n=" << n;
+                }
+    }
+}
+
 TEST(Simd, CorrectionDecidesClampingFromTheValues)
 {
     // Factors above 1 with real-sized values: the clamps cannot act, so the

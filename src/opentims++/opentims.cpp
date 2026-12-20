@@ -226,9 +226,9 @@ void TimsFrame::decode_run(const DecompressedView& data, PeakCursor& cursor,
     const opentims_simd::DecodeKernels& kernels = opentims_simd::decode_kernels();
 
     const size_t word = num_scans + 2 * size_t(cursor.peak);
-    kernels.unshuffle_pairs(tofs, intensities,
-                          data.bytes0 + word, data.bytes1 + word, data.bytes2 + word, data.bytes3 + word, n);
-    kernels.correct_intensities(intensities, n, intensity_correction);
+    kernels.unshuffle_correct(tofs, intensities,
+                              data.bytes0 + word, data.bytes1 + word, data.bytes2 + word, data.bytes3 + word,
+                              n, intensity_correction);
 
     // Moves the cursor to the next scan, reading its peak count from the headers.
     auto next_scan = [&]

@@ -226,9 +226,9 @@ void TimsFrame::decode_run(const DecompressedView& data, PeakCursor& cursor,
     const opentims_simd::DecodeKernels& kernels = opentims_simd::decode_kernels();
 
     const size_t word = num_scans + 2 * size_t(cursor.peak);
-    kernels.unshuffle_pairs(tofs, intensities,
-                          data.bytes0 + word, data.bytes1 + word, data.bytes2 + word, data.bytes3 + word, n);
-    kernels.correct_intensities(intensities, n, intensity_correction);
+    kernels.unshuffle_correct(tofs, intensities,
+                              data.bytes0 + word, data.bytes1 + word, data.bytes2 + word, data.bytes3 + word,
+                              n, intensity_correction);
 
     // Moves the cursor to the next scan, reading its peak count from the headers.
     auto next_scan = [&]
@@ -958,6 +958,22 @@ void TimsDataHandle::decode_frames(const uint32_t* indexes,
     if(n_threads <= 1)
     {
         ThreadingManager::get_instance().set_converter_threading();
+        // The handle's scratch, unless another thread is using it: then scratch of our
+        // own, rather than waiting (see scratch_mutex).
+        std::unique_lock<std::mutex> scratch(scratch_mutex, std::try_to_lock);
+        char* buffer = decompression_buffer.get();
+        ZSTD_DCtx* ctx = zstd_dctx.get();
+        std::unique_ptr<char[]> own_buffer;
+        std::unique_ptr<ZSTD_DCtx, decltype(&ZSTD_freeDCtx)> own_ctx(nullptr, &ZSTD_freeDCtx);
+        if(!scratch.owns_lock())
+        {
+            own_buffer.reset(new char[decomp_buffer_size]);  // not zeroed: decompression writes it
+            own_ctx.reset(ZSTD_createDCtx());
+            if(!own_ctx)
+                throw std::bad_alloc();
+            buffer = own_buffer.get();
+            ctx = own_ctx.get();
+        }
         // Uses data cached by TimsFrame::decompress(), if any.
         for(const auto& task : to_decode)
         {
@@ -965,7 +981,7 @@ void TimsDataHandle::decode_frames(const uint32_t* indexes,
             if(!frame_has_peaks(frame))
                 continue;
             decode_into(frame, frame.cached.bytes0 != nullptr ? frame.cached
-                                   : frame.decompress_into(decompression_buffer.get(), zstd_dctx.get()),
+                                   : frame.decompress_into(buffer, ctx),
                         task.output, stream);
         }
     }
@@ -1436,10 +1452,15 @@ void TimsDataHandle::per_frame_TIC(uint32_t* result)
     if(m_peaks_in_frame == 0)
         return;
     std::unique_ptr<uint32_t[]> intensities = std::make_unique<uint32_t[]>(m_peaks_in_frame);
+    // Scratch of its own, not the handle's, so that other threads may use the handle meanwhile.
+    std::unique_ptr<char[]> buffer(new char[decomp_buffer_size]);  // not zeroed: decompression writes it
+    std::unique_ptr<ZSTD_DCtx, decltype(&ZSTD_freeDCtx)> ctx(ZSTD_createDCtx(), &ZSTD_freeDCtx);
+    if(!ctx)
+        throw std::bad_alloc();
 
     for(auto it = frame_descs.begin(); it != frame_descs.end(); it++)
     {
-        it->second.save_to_buffs(nullptr, nullptr, nullptr, intensities.get(), nullptr, nullptr, nullptr, zstd_dctx.get());
+        it->second.save_to_buffs(nullptr, nullptr, nullptr, intensities.get(), nullptr, nullptr, nullptr, buffer.get(), ctx.get());
         uint32_t acc = 0;
         const size_t n_peaks = it->second.num_peaks;
         for(size_t ii = 0; ii < n_peaks; ii++)

@@ -447,6 +447,159 @@ void correct(uint32_t* v, std::size_t n, double c)
 }
 #endif
 
+// ---- Un-shuffling and correcting in one go. ----
+// unshuffle_pairs, then correct on the intensities, without storing them in
+// between: each vector of intensities is corrected in registers. Clamped every
+// time, as the definition says, by a max and a min per vector: cheaper than the
+// pass over the values that correct makes to see whether clamping can act.
+// max(x, 0) is x > 0 ? x : 0 (0 for a NaN) and min(x, top) is x < top ? x : top,
+// with x86's operand order, exactly correct_one_clamped's two comparisons.
+
+#if OPENTIMS_SIMD_AVX512
+inline __m256i correct8_clamped(__m256i u, __m512d cc, __m512d half, __m512d zero, __m512d top)
+{
+    __m512d x = _mm512_add_pd(_mm512_mul_pd(_mm512_cvtepu32_pd(u), cc), half);
+    x = _mm512_min_pd(_mm512_max_pd(x, zero), top);
+    return _mm512_cvttpd_epu32(x);
+}
+#elif OPENTIMS_SIMD_SSE41
+// 4 values. As in correct_unclamped: the sign flip makes uint32 <-> int32
+// exact; x in [0, UINT32_MAX] after the clamps, so floor(x) - 2^31 fits int32.
+inline __m128i correct4_clamped(__m128i u, __m128d cc, __m128d half, __m128d zero, __m128d top,
+                                __m128d t31, __m128i flip)
+{
+    const __m128i s = _mm_xor_si128(u, flip);
+    __m128d x = _mm_add_pd(_mm_cvtepi32_pd(s), t31);
+    __m128d y = _mm_add_pd(_mm_cvtepi32_pd(_mm_shuffle_epi32(s, 0xEE)), t31);
+    x = _mm_add_pd(_mm_mul_pd(x, cc), half);
+    y = _mm_add_pd(_mm_mul_pd(y, cc), half);
+    x = _mm_sub_pd(_mm_floor_pd(_mm_min_pd(_mm_max_pd(x, zero), top)), t31);
+    y = _mm_sub_pd(_mm_floor_pd(_mm_min_pd(_mm_max_pd(y, zero), top)), t31);
+    return _mm_xor_si128(_mm_unpacklo_epi64(_mm_cvttpd_epi32(x), _mm_cvttpd_epi32(y)), flip);
+}
+#endif
+#if OPENTIMS_SIMD_AVX2 && !OPENTIMS_SIMD_AVX512
+inline __m256i correct8_clamped(__m256i u, __m256d cc, __m256d half, __m256d zero, __m256d top,
+                                __m256d t31, __m256i flip)
+{
+    const __m256i s = _mm256_xor_si256(u, flip);
+    __m256d x = _mm256_add_pd(_mm256_cvtepi32_pd(_mm256_castsi256_si128(s)), t31);
+    __m256d y = _mm256_add_pd(_mm256_cvtepi32_pd(_mm256_extracti128_si256(s, 1)), t31);
+    x = _mm256_add_pd(_mm256_mul_pd(x, cc), half);
+    y = _mm256_add_pd(_mm256_mul_pd(y, cc), half);
+    x = _mm256_sub_pd(_mm256_floor_pd(_mm256_min_pd(_mm256_max_pd(x, zero), top)), t31);
+    y = _mm256_sub_pd(_mm256_floor_pd(_mm256_min_pd(_mm256_max_pd(y, zero), top)), t31);
+    const __m256i r = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm256_cvttpd_epi32(x)), _mm256_cvttpd_epi32(y), 1);
+    return _mm256_xor_si256(r, flip);
+}
+#endif
+#if OPENTIMS_SIMD_NEON
+// The saturating conversions clamp, as in correct.
+inline uint32x4_t correct4_clamped(uint32x4_t u, float64x2_t cc, float64x2_t half)
+{
+    float64x2_t x = vcvtq_f64_u64(vmovl_u32(vget_low_u32(u)));
+    float64x2_t y = vcvtq_f64_u64(vmovl_high_u32(u));
+    x = vaddq_f64(opaque(vmulq_f64(x, cc)), half);
+    y = vaddq_f64(opaque(vmulq_f64(y, cc)), half);
+    return vqmovn_high_u64(vqmovn_u64(vcvtq_u64_f64(x)), vcvtq_u64_f64(y));
+}
+#endif
+
+void unshuffle_correct(uint32_t* deltas, uint32_t* intensities,
+                       const char* c0, const char* c1, const char* c2, const char* c3, std::size_t n, double c)
+{
+#if OPENTIMS_SIMD_SSE41 || OPENTIMS_SIMD_NEON
+    const unsigned char* b0 = reinterpret_cast<const unsigned char*>(c0);
+    const unsigned char* b1 = reinterpret_cast<const unsigned char*>(c1);
+    const unsigned char* b2 = reinterpret_cast<const unsigned char*>(c2);
+    const unsigned char* b3 = reinterpret_cast<const unsigned char*>(c3);
+    std::size_t k = 0;
+#if OPENTIMS_SIMD_AVX512
+    const __m512i low_bytes = _mm512_set1_epi16(0x00FF);
+    const __m512i order = _mm512_set_epi64(7, 3, 6, 2, 5, 1, 4, 0);
+    const __m512d cc = _mm512_set1_pd(c), half = _mm512_set1_pd(0.5), zero = _mm512_setzero_pd(), top = _mm512_set1_pd(uint32_max);
+    for(; k + 32 <= n; k += 32)
+    {
+        const __m512i p0 = _mm512_loadu_si512(b0 + 2*k), p1 = _mm512_loadu_si512(b1 + 2*k);
+        const __m512i p2 = _mm512_loadu_si512(b2 + 2*k), p3 = _mm512_loadu_si512(b3 + 2*k);
+        const __m512i dl = _mm512_permutexvar_epi64(order, _mm512_ternarylogic_epi64(p0, _mm512_slli_epi16(p1, 8), low_bytes, 0xEC));
+        const __m512i vl = _mm512_permutexvar_epi64(order, _mm512_ternarylogic_epi64(p1, _mm512_srli_epi16(p0, 8), low_bytes, 0xDC));
+        const __m512i dh = _mm512_permutexvar_epi64(order, _mm512_ternarylogic_epi64(p2, _mm512_slli_epi16(p3, 8), low_bytes, 0xEC));
+        const __m512i vh = _mm512_permutexvar_epi64(order, _mm512_ternarylogic_epi64(p3, _mm512_srli_epi16(p2, 8), low_bytes, 0xDC));
+        _mm512_storeu_si512(deltas + k, _mm512_unpacklo_epi16(dl, dh));
+        _mm512_storeu_si512(deltas + k + 16, _mm512_unpackhi_epi16(dl, dh));
+        const __m512i v0 = _mm512_unpacklo_epi16(vl, vh), v1 = _mm512_unpackhi_epi16(vl, vh);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(intensities + k), correct8_clamped(_mm512_castsi512_si256(v0), cc, half, zero, top));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(intensities + k + 8), correct8_clamped(_mm512_extracti64x4_epi64(v0, 1), cc, half, zero, top));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(intensities + k + 16), correct8_clamped(_mm512_castsi512_si256(v1), cc, half, zero, top));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(intensities + k + 24), correct8_clamped(_mm512_extracti64x4_epi64(v1, 1), cc, half, zero, top));
+    }
+#elif OPENTIMS_SIMD_AVX2
+    const __m256i low_bytes = _mm256_set1_epi16(0x00FF);
+    const __m256i flip = _mm256_set1_epi32(int(0x80000000u));
+    const __m256d cc = _mm256_set1_pd(c), half = _mm256_set1_pd(0.5), zero = _mm256_setzero_pd(),
+                  top = _mm256_set1_pd(uint32_max), t31 = _mm256_set1_pd(two31);
+    for(; k + 16 <= n; k += 16)
+    {
+        const __m256i p0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b0 + 2*k));
+        const __m256i p1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b1 + 2*k));
+        const __m256i p2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b2 + 2*k));
+        const __m256i p3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b3 + 2*k));
+        const __m256i dl = _mm256_permute4x64_epi64(_mm256_or_si256(_mm256_and_si256(p0, low_bytes), _mm256_slli_epi16(p1, 8)), 0xD8);
+        const __m256i vl = _mm256_permute4x64_epi64(_mm256_or_si256(_mm256_srli_epi16(p0, 8), _mm256_andnot_si256(low_bytes, p1)), 0xD8);
+        const __m256i dh = _mm256_permute4x64_epi64(_mm256_or_si256(_mm256_and_si256(p2, low_bytes), _mm256_slli_epi16(p3, 8)), 0xD8);
+        const __m256i vh = _mm256_permute4x64_epi64(_mm256_or_si256(_mm256_srli_epi16(p2, 8), _mm256_andnot_si256(low_bytes, p3)), 0xD8);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(deltas + k), _mm256_unpacklo_epi16(dl, dh));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(deltas + k + 8), _mm256_unpackhi_epi16(dl, dh));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(intensities + k),
+                            correct8_clamped(_mm256_unpacklo_epi16(vl, vh), cc, half, zero, top, t31, flip));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(intensities + k + 8),
+                            correct8_clamped(_mm256_unpackhi_epi16(vl, vh), cc, half, zero, top, t31, flip));
+    }
+#elif OPENTIMS_SIMD_SSE41
+    const __m128i low_bytes = _mm_set1_epi16(0x00FF);
+    const __m128i flip = _mm_set1_epi32(int(0x80000000u));
+    const __m128d cc = _mm_set1_pd(c), half = _mm_set1_pd(0.5), zero = _mm_setzero_pd(),
+                  top = _mm_set1_pd(uint32_max), t31 = _mm_set1_pd(two31);
+    for(; k + 8 <= n; k += 8)
+    {
+        const __m128i p0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b0 + 2*k));
+        const __m128i p1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b1 + 2*k));
+        const __m128i p2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b2 + 2*k));
+        const __m128i p3 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b3 + 2*k));
+        const __m128i dl = _mm_or_si128(_mm_and_si128(p0, low_bytes), _mm_slli_epi16(p1, 8));
+        const __m128i vl = _mm_or_si128(_mm_srli_epi16(p0, 8), _mm_andnot_si128(low_bytes, p1));
+        const __m128i dh = _mm_or_si128(_mm_and_si128(p2, low_bytes), _mm_slli_epi16(p3, 8));
+        const __m128i vh = _mm_or_si128(_mm_srli_epi16(p2, 8), _mm_andnot_si128(low_bytes, p3));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(deltas + k), _mm_unpacklo_epi16(dl, dh));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(deltas + k + 4), _mm_unpackhi_epi16(dl, dh));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(intensities + k),
+                         correct4_clamped(_mm_unpacklo_epi16(vl, vh), cc, half, zero, top, t31, flip));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(intensities + k + 4),
+                         correct4_clamped(_mm_unpackhi_epi16(vl, vh), cc, half, zero, top, t31, flip));
+    }
+#else   // NEON
+    const float64x2_t cc = vdupq_n_f64(c), half = vdupq_n_f64(0.5);
+    for(; k + 8 <= n; k += 8)
+    {
+        const uint16x8_t p0 = vreinterpretq_u16_u8(vld1q_u8(b0 + 2*k)), p1 = vreinterpretq_u16_u8(vld1q_u8(b1 + 2*k));
+        const uint16x8_t p2 = vreinterpretq_u16_u8(vld1q_u8(b2 + 2*k)), p3 = vreinterpretq_u16_u8(vld1q_u8(b3 + 2*k));
+        const uint16x8_t dl = vsliq_n_u16(p0, p1, 8), dh = vsliq_n_u16(p2, p3, 8);
+        const uint16x8_t vl = vsriq_n_u16(p1, p0, 8), vh = vsriq_n_u16(p3, p2, 8);
+        vst1q_u16(reinterpret_cast<uint16_t*>(deltas + k), vzip1q_u16(dl, dh));
+        vst1q_u16(reinterpret_cast<uint16_t*>(deltas + k + 4), vzip2q_u16(dl, dh));
+        vst1q_u32(intensities + k, correct4_clamped(vreinterpretq_u32_u16(vzip1q_u16(vl, vh)), cc, half));
+        vst1q_u32(intensities + k + 4, correct4_clamped(vreinterpretq_u32_u16(vzip2q_u16(vl, vh)), cc, half));
+    }
+#endif
+    unshuffle_pairs_tail(deltas, intensities, b0, b1, b2, b3, k, n);
+    correct_clamped(intensities + k, n - k, c);
+#else
+    unshuffle_pairs(deltas, intensities, c0, c1, c2, c3, n);
+    correct(intensities, n, c);
+#endif
+}
+
 // ---- The open-source converters: y = intercept + slope * x, squared for m/z
 // (sqrt(m/z) is linear in TOF), 1/K0 as it is. ----
 // Converting uint32 to double is exact on every route, and nothing is fused,
@@ -754,7 +907,7 @@ constexpr std::size_t lanes()
 }  // anonymous namespace
 
 extern const DecodeKernels kernels;
-extern const DecodeKernels kernels = { &unshuffle, &unshuffle_pairs, &correct,
+extern const DecodeKernels kernels = { &unshuffle, &unshuffle_pairs, &correct, &unshuffle_correct,
                                        &tof_to_mz, &tof_to_mz_f64, &scan_to_im, &scan_to_im_f64,
                                        &prefix_sum,
                                        &stream_copy32, &stream_fill32, &stream_fill64, &stream_fence,

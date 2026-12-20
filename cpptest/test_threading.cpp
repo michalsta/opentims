@@ -258,6 +258,57 @@ TEST(Threading, ThreadedExtractionWhileThreadCountChanges)
     EXPECT_TRUE(ok);
 }
 
+// One handle, many threads, each extracting and summing as it pleases: with one
+// extraction thread, every extraction takes the single-threaded path, which decodes
+// with the handle's own scratch while it is free and with scratch of its own while
+// another thread holds it.
+TEST(Threading, OneHandleSharedByManyThreads)
+{
+    ThreadCountGuard guard;
+    TempDir tmp;
+    const DatasetSpec spec = random_dataset(33, 40, 60, 12, 1, 1, 7);
+    write_dataset(spec, tmp.path());
+    TimsDataHandle h(tmp.path().string());
+    const std::vector<uint32_t> ids = all_ids(spec);
+    std::vector<uint32_t> want_tic(h.max_frame_id() - h.min_frame_id() + 1);
+    h.per_frame_TIC(want_tic.data());
+
+    for(size_t extraction_threads : {size_t(1), size_t(3)})
+    {
+        ThreadingManager::get_instance().set_num_threads(extraction_threads);
+        std::atomic<int> mismatches{0};
+        std::vector<std::thread> threads;
+        for(uint32_t t = 0; t < 8; t++)
+            threads.emplace_back([&, t]() {
+                for(uint32_t i = 0; i < 30; i++)
+                {
+                    // One frame, then a few, then a TIC now and then.
+                    std::vector<uint32_t> want_ids{ids[(t * 7 + i) % ids.size()]};
+                    if(i % 3 == 1)
+                        for(uint32_t k = 1; k < 4; k++)
+                            want_ids.push_back(ids[(t + i * k) % ids.size()]);
+                    const Columns exp = expected_columns(spec, want_ids);
+                    Columns c;
+                    c.resize(exp.size());
+                    h.extract_frames(want_ids, c.frame.data(), c.scan.data(), c.tof.data(), c.intensity.data(),
+                                     c.mz.data(), c.inv_ion_mobility.data(), c.retention_time.data());
+                    if(c.frame != exp.frame || c.scan != exp.scan || c.tof != exp.tof || c.intensity != exp.intensity)
+                        mismatches++;
+                    if(i % 10 == 9)
+                    {
+                        std::vector<uint32_t> tic(want_tic.size());
+                        h.per_frame_TIC(tic.data());
+                        if(tic != want_tic)
+                            mismatches++;
+                    }
+                }
+            });
+        for(auto& th : threads)
+            th.join();
+        EXPECT_EQ(mismatches.load(), 0) << "with " << extraction_threads << " extraction threads";
+    }
+}
+
 TEST(ThreadingManager, ThreadCounts)
 {
     ThreadCountGuard guard;

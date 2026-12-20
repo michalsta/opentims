@@ -8,7 +8,7 @@
 use std::ops::ControlFlow;
 use std::path::PathBuf;
 
-use opentimsrust::{Columns, Conversion, Error, OpenOptions, OpenTims, PeakBuffers};
+use opentimsrust::{Columns, Conversion, Error, OpenOptions, OpenTims, PeakBuffers, Workspace};
 
 fn data_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -420,4 +420,141 @@ fn handles_move_between_threads() {
     for h in handles {
         assert_eq!(h.join().unwrap(), want);
     }
+}
+
+// Extracts `ids` with a workspace, into columns sized for them.
+fn extract_with(ot: &OpenTims, ws: &mut Workspace, ids: &[u32]) -> opentimsrust::Peaks {
+    let want = ot.query(ids, Columns::ALL).unwrap();
+    let n = want.len();
+    let (mut frame, mut scan, mut tof, mut intensity) =
+        (vec![0; n], vec![0; n], vec![0; n], vec![0; n]);
+    let (mut mz, mut im, mut rt) = (vec![0.0; n], vec![0.0; n], vec![0.0; n]);
+    let got = ot
+        .extract_into_with(
+            ws,
+            ids,
+            PeakBuffers {
+                frame: Some(&mut frame),
+                scan: Some(&mut scan),
+                tof: Some(&mut tof),
+                intensity: Some(&mut intensity),
+                mz: Some(&mut mz),
+                inv_ion_mobility: Some(&mut im),
+                retention_time: Some(&mut rt),
+            },
+        )
+        .unwrap();
+    assert_eq!(got, n);
+    assert_eq!(frame, want.frame);
+    assert_eq!(scan, want.scan);
+    assert_eq!(tof, want.tof);
+    assert_eq!(intensity, want.intensity);
+    assert_eq!(mz, want.mz);
+    assert_eq!(im, want.inv_ion_mobility);
+    assert_eq!(rt, want.retention_time);
+    want
+}
+
+#[test]
+fn workspace_extraction_matches_query() {
+    let ot = open();
+    let mut ws = Workspace::new().unwrap();
+    for ids in [&[1u32, 2][..], &[2, 1, 2], &[2], &[]] {
+        extract_with(&ot, &mut ws, ids);
+    }
+    // Column subsets, and a buffer larger than needed.
+    let mut tof = vec![7u32; 12];
+    let n = ot
+        .extract_into_with(
+            &mut ws,
+            &[1, 2],
+            PeakBuffers {
+                tof: Some(&mut tof),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(n, 10);
+    let want: Vec<u32> = EXPECTED.iter().map(|e| e.2).collect();
+    assert_eq!(&tof[..10], &want[..]);
+    assert_eq!(&tof[10..], &[7, 7]);
+
+    let mut small = vec![0u32; 9];
+    let err = ot.extract_into_with(
+        &mut ws,
+        &[1, 2],
+        PeakBuffers {
+            scan: Some(&mut small),
+            ..Default::default()
+        },
+    );
+    assert!(matches!(err, Err(Error::InvalidArgument(_))));
+    let mut buf = vec![0u32; 10];
+    let err = ot.extract_into_with(
+        &mut ws,
+        &[1, 3],
+        PeakBuffers {
+            tof: Some(&mut buf),
+            ..Default::default()
+        },
+    );
+    assert!(matches!(err, Err(Error::OpenTims(_))));
+    // The workspace is still usable after an error.
+    extract_with(&ot, &mut ws, &[2, 1]);
+}
+
+#[test]
+fn workspace_peak_visitor() {
+    let ot = open();
+    let mut ws = Workspace::new().unwrap();
+    for id in [1, 2, 1] {
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        ot.for_each_peak(id, |s, t, i| a.push((s, t, i))).unwrap();
+        ot.for_each_peak_with(&mut ws, id, |s, t, i| b.push((s, t, i)))
+            .unwrap();
+        assert_eq!(a, b);
+    }
+    let found = ot
+        .try_for_each_peak_with(&mut ws, 1, |scan, _, intensity| {
+            if intensity > 50 {
+                ControlFlow::Break(scan)
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .unwrap();
+    assert_eq!(found, Some(53));
+    assert!(ot.for_each_peak_with(&mut ws, 3, |_, _, _| ()).is_err());
+}
+
+#[test]
+fn one_handle_shared_by_threads() {
+    fn sync<T: Sync + Send>() {}
+    sync::<OpenTims>();
+
+    let ot = open();
+    let want = ot.query_all(Columns::ALL).unwrap();
+    let want_tic = ot.frames_tic().unwrap();
+    // One extraction thread sends every query down the core's single-threaded path,
+    // whose scratch the threads then contend for.
+    for threads in [1, 0] {
+        opentimsrust::set_num_threads(threads).unwrap();
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    let mut ws = Workspace::new().unwrap();
+                    for _ in 0..50 {
+                        assert_eq!(ot.query_all(Columns::ALL).unwrap(), want);
+                        assert_eq!(ot.query(&[2], Columns::ALL).unwrap().tof, want.tof[5..]);
+                        assert_eq!(extract_with(&ot, &mut ws, &[1, 2]), want);
+                        assert_eq!(ot.frames_tic().unwrap(), want_tic);
+                        let mut n = 0;
+                        ot.for_each_peak_with(&mut ws, 1, |_, _, _| n += 1).unwrap();
+                        assert_eq!(n, 5);
+                    }
+                });
+            }
+        });
+    }
+    opentimsrust::set_num_threads(0).unwrap();
 }

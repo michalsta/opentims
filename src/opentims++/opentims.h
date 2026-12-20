@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -407,6 +408,12 @@ private:
 
     // Owned, so that a constructor throwing after init() created it does not leak it.
     std::unique_ptr<ZSTD_DCtx, size_t(*)(ZSTD_DCtx*)> zstd_dctx;
+
+    // Held while the single-threaded extraction path decodes with decompression_buffer
+    // and zstd_dctx. A concurrent extraction from another thread does not wait for it:
+    // it decodes with scratch of its own, so const-style use of a handle (extraction,
+    // TIC, peak sums, conversion) is safe from several threads at once.
+    std::mutex scratch_mutex;
 
 public:
     size_t get_decomp_buffer_size() const { return decomp_buffer_size; };

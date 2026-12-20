@@ -12,14 +12,27 @@ Each release's section becomes the notes of its GitHub release, and
 ### Rust
 
 - New: `opentimsrust`, Rust bindings in `src/opentimsrust`. The core is
-  compiled into the crate; SQLite and zstd come from `libsqlite3-sys` and
-  `zstd-sys`. Covers opening datasets (converter choice, pressure
+  compiled into the crate, with the frame decoder's runtime SIMD dispatch on
+  x86 with GCC or Clang, as in the Python module; SQLite and zstd come from
+  `libsqlite3-sys` and `zstd-sys`. Covers opening datasets (converter choice, pressure
   compensation), frame metadata, multithreaded extraction of any column
   subset into new or caller-provided buffers, per-frame TIC,
   `sum_intensity_in_tof_ranges`, per-frame peak visitors, the four
-  converters, and Bruker's library through `setup_bruker`.
+  converters, and Bruker's library through `setup_bruker`. `OpenTims` is
+  `Send` and `Sync`: threads may share one handle. For threads of the
+  caller's own, `Workspace` holds a decompression buffer and zstd context, and
+  `extract_into_with` and `for_each_peak_with` decode on the calling thread
+  with it.
 
 ### Core
+
+- A `TimsDataHandle` may be used by several threads at once for extraction,
+  `per_frame_TIC`, `sum_intensity_in_tof_ranges` and conversion. Before,
+  single-threaded extraction and `per_frame_TIC` decoded with one buffer and
+  zstd context per handle, so concurrent calls corrupted each other's output.
+  Now the first such call borrows the handle's scratch and concurrent ones
+  decode with their own; `per_frame_TIC` always uses its own, and no longer
+  allocates a decompression buffer per frame.
 
 - `TimsFrame::for_each_peak(visit, buffer, ctx)` calls `visit(scan, tof,
   intensity)` for every peak of a frame without storing the peaks, for

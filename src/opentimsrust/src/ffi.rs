@@ -13,6 +13,11 @@ pub struct OtHandle {
 }
 
 #[repr(C)]
+pub struct OtWorkspace {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct OtFrameInfo {
     pub id: u32,
@@ -147,6 +152,31 @@ extern "C" {
 
     pub fn ot_for_each_peak(
         h: *mut OtHandle,
+        frame_id: u32,
+        visit: OtPeakVisitor,
+        ctx: *mut c_void,
+        err: *mut *mut c_char,
+    ) -> c_int;
+
+    pub fn ot_workspace_new(err: *mut *mut c_char) -> *mut OtWorkspace;
+    pub fn ot_workspace_free(w: *mut OtWorkspace);
+    pub fn ot_extract_frames_ws(
+        h: *mut OtHandle,
+        ws: *mut OtWorkspace,
+        ids: *const u32,
+        n: usize,
+        frame_ids: *mut u32,
+        scan_ids: *mut u32,
+        tofs: *mut u32,
+        intensities: *mut u32,
+        mzs: *mut f64,
+        inv_ion_mobilities: *mut f64,
+        retention_times: *mut f64,
+        err: *mut *mut c_char,
+    ) -> c_int;
+    pub fn ot_for_each_peak_ws(
+        h: *mut OtHandle,
+        ws: *mut OtWorkspace,
         frame_id: u32,
         visit: OtPeakVisitor,
         ctx: *mut c_void,

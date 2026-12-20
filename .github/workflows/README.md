@@ -10,7 +10,7 @@ retrigger a job, update this file in the same change.
 | `r_check.yml` (R CMD check) | pushes and PRs touching the R package, the C++ core, `pytest/test.d`, `CHANGELOG.md` or itself; release; by hand | the quick R checks |
 | `run_tests.yml` (named "Build") | every PR; pushes to `master`, `main`, `devel`, `tests`, `ci-test`; release | pytest |
 | `cpp_tests.yml` | every PR; pushes to the same branches; by hand | not part of the release |
-| `rust_tests.yml` | pushes to the same branches; release; by hand | the Rust crate |
+| `rust_tests.yml` | PRs touching the crate, the C++ core, `pytest/test.d` or itself; pushes to the same branches; release; by hand | the Rust crate |
 | `build_crate.yml` | release; by hand | the `.crate` as uploaded to crates.io |
 | `build_wheels.yml` (also named "Build") | pushes to `ci-test`; release | |
 | `cran_flavours.yml` | PRs touching what `r_check.yml` watches (or `.github/scripts/fedora_clang_check.sh`); weekly (Mon 04:00 UTC), gated; release; by hand; pushes that change it or its script. **Not on ordinary pushes, by decision**: 13 slow jobs. | `gh workflow run cran_flavours.yml` |

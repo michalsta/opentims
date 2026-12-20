@@ -9,6 +9,12 @@ on:
             - devel
             - tests
             - opentimsrust
+    pull_request:
+        paths:
+            - 'src/opentimsrust/**'
+            - 'src/opentims\+\+/**'
+            - 'pytest/test.d/**'
+            - '.github/workflows/rust_tests.yml'
     workflow_call:
         inputs:
             ref:

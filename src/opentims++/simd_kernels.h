@@ -92,21 +92,21 @@ typedef void (*stream_fill64_fn)(double* dst, double value, std::size_t n);
 typedef void (*stream_fence_fn)();
 
 struct DecodeKernels {
-    unshuffle_fn       unshuffle;
-    unshuffle_pairs_fn unshuffle_pairs;
-    correct_fn         correct_intensities;
-    unshuffle_correct_fn unshuffle_correct;
-    tof_to_mz_fn       tof_to_mz;
-    tof_to_mz_f64_fn   tof_to_mz_f64;
-    scan_to_im_fn      scan_to_im;
-    scan_to_im_f64_fn  scan_to_im_f64;
-    prefix_sum_fn      prefix_sum;
-    stream_copy_fn     stream_copy32;
-    stream_fill32_fn   stream_fill32;
-    stream_fill64_fn   stream_fill64;
-    stream_fence_fn    stream_fence;
-    const char*        name;    /*!< "sse2", "sse4", "avx2", "avx512", "neon", "simd" or "plain loops": what the kernels are written for. */
-    std::size_t        lanes;   /*!< 32-bit lanes per vector register; 0 if this level was not built. */
+    unshuffle_fn       unshuffle = nullptr;
+    unshuffle_pairs_fn unshuffle_pairs = nullptr;
+    correct_fn         correct_intensities = nullptr;
+    unshuffle_correct_fn unshuffle_correct = nullptr;
+    tof_to_mz_fn       tof_to_mz = nullptr;
+    tof_to_mz_f64_fn   tof_to_mz_f64 = nullptr;
+    scan_to_im_fn      scan_to_im = nullptr;
+    scan_to_im_f64_fn  scan_to_im_f64 = nullptr;
+    prefix_sum_fn      prefix_sum = nullptr;
+    stream_copy_fn     stream_copy32 = nullptr;
+    stream_fill32_fn   stream_fill32 = nullptr;
+    stream_fill64_fn   stream_fill64 = nullptr;
+    stream_fence_fn    stream_fence = nullptr;
+    const char*        name = nullptr;    /*!< "sse2", "sse4", "avx2", "avx512", "neon", "simd" or "plain loops": what the kernels are written for. */
+    std::size_t        lanes = 0;   /*!< 32-bit lanes per vector register; 0 if this level was not built. */
 };
 
 //! Levels, ordered by capability; the highest usable one is the default.

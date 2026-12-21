@@ -15,7 +15,9 @@ query_slice(opentims, from = NULL, to = NULL, by = 1, columns = all_columns)
 
 \item{by}{Every by-th frame gets extracted (starting from the first one).}
 
-\item{columns}{Vector of columns to extract. Defaults to all columns.}
+\item{columns}{Vector of columns to extract. Defaults to all columns but
+'raw_intensity': the intensities as stored, which 'intensity' gives corrected
+to a 100 ms accumulation time. Ask for it by name.}
 }
 \value{
 data.frame with selected columns.

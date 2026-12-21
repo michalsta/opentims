@@ -13,6 +13,16 @@ NULL
 }
 
 all_columns = c('frame','scan','tof','intensity','mz','inv_ion_mobility','retention_time')
+# Columns given on request only, outside the default selection (all_columns):
+# 'raw_intensity' is the detector count as stored, without the correction to a
+# 100 ms accumulation time that 'intensity' has.
+extra_columns = c('raw_intensity')
+accepted_columns = c(all_columns, extra_columns)
+
+check_columns <- function(columns){
+  if(!all(columns %in% accepted_columns))
+    stop(paste0("Wrong column names. Choose among:\n", paste0(accepted_columns, sep=" ", collapse="")))
+}
 
 # Validate user-given frame numbers here: the C++ side only reports 'unordered_map::at'.
 check_frames <- function(opentims, frames){
@@ -370,7 +380,9 @@ retention_times <- function(opentims){
 #'
 #' @param opentims Instance of OpenTIMS.
 #' @param frames Vector of frame numbers to extract.
-#' @param columns Vector of columns to extract. Defaults to all columns.
+#' @param columns Vector of columns to extract. Defaults to all columns but
+#' 'raw_intensity': the intensities as stored, which 'intensity' gives corrected
+#' to a 100 ms accumulation time. Ask for it by name.
 #' @return data.frame with selected columns.
 #' @export
 #' @examples
@@ -385,7 +397,7 @@ query <- function(opentims,
                  columns=all_columns){
   col = opentims@all_columns %in% columns
 
-  if(!all(columns %in% all_columns)) stop(paste0("Wrong column names. Choose among:\n", paste0(all_columns, sep=" ", collapse="")))
+  check_columns(columns)
 
   df = tdf_extract_frames( opentims@handle,
                            check_frames(opentims, frames),
@@ -395,7 +407,8 @@ query <- function(opentims,
                            get_intensities = col[4],
                            get_mzs = col[5],
                            get_inv_ion_mobilities = col[6],
-                           get_retention_times = col[7] )
+                           get_retention_times = col[7],
+                           get_raw_intensities = 'raw_intensity' %in% columns )
 
   as.data.frame(df)[,columns, drop=F] # What an idiot invented drop=T as default????
 }
@@ -412,7 +425,9 @@ query <- function(opentims,
 #' @param from First frame to extract.
 #' @param to Last frame to extract.
 #' @param by Every by-th frame gets extracted (starting from the first one).
-#' @param columns Vector of columns to extract. Defaults to all columns.
+#' @param columns Vector of columns to extract. Defaults to all columns but
+#' 'raw_intensity': the intensities as stored, which 'intensity' gives corrected
+#' to a 100 ms accumulation time. Ask for it by name.
 #' @return data.frame with selected columns.
 #' @export
 #' @examples
@@ -429,6 +444,7 @@ query_slice <- function(opentims,
                        by=1,
                        columns=all_columns){
   col = opentims@all_columns %in% columns
+  check_columns(columns)
 
   # Border conditions.
   if(is.null(from)) from = opentims@min_frame
@@ -445,7 +461,8 @@ query_slice <- function(opentims,
                                  get_intensities = col[4],
                                  get_mzs = col[5],
                                  get_inv_ion_mobilities = col[6],
-                                 get_retention_times = col[7] )
+                                 get_retention_times = col[7],
+                                 get_raw_intensities = 'raw_intensity' %in% columns )
   as.data.frame(df)[,columns, drop=F] # What an idiot invented drop=T as default????
 }
 
@@ -459,7 +476,8 @@ query_slice <- function(opentims,
 #'
 #' @param opentims Instance of OpenTIMS.
 #' @param frames Vector of frame numbers to extract.
-#' @param columns Vector of columns to extract. Defaults to all columns.
+#' @param columns Vector of columns to extract. Defaults to all columns but
+#' 'raw_intensity' (see \code{\link{query}}).
 #' @return A named list of data.frames, one per distinct frame, in order of
 #' first request and named by frame number. Each data.frame has the requested
 #' columns, with one row per peak, as returned by \code{\link{query}}.
@@ -476,7 +494,7 @@ query_slice <- function(opentims,
 get_separate_frames <- function(opentims,
                                 frames,
                                 columns=all_columns){
-  if(!all(columns %in% all_columns)) stop(paste0("Wrong column names. Choose among:\n", paste0(all_columns, sep=" ", collapse="")))
+  check_columns(columns)
 
   frames = unique(as.integer(frames))
   res = tdf_extract_separate_frames(opentims@handle, frames, unique(columns))
@@ -497,7 +515,9 @@ get_right_position <- function(x,y) ifelse(x < y[1], NA, findInterval(x, y, left
 #' @param opentims Instance of OpenTIMS.
 #' @param min_retention_time Lower boundry on retention time.
 #' @param max_retention_time Upper boundry on retention time.
-#' @param columns Vector of columns to extract. Defaults to all columns.
+#' @param columns Vector of columns to extract. Defaults to all columns but
+#' 'raw_intensity': the intensities as stored, which 'intensity' gives corrected
+#' to a 100 ms accumulation time. Ask for it by name.
 #' @return data.frame with selected columns.
 #' @export
 #' @examples

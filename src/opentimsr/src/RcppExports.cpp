@@ -127,8 +127,8 @@ BEGIN_RCPP
 END_RCPP
 }
 // tdf_extract_frames
-Rcpp::List tdf_extract_frames(const Rcpp::XPtr<TimsDataHandle> tdf, const Rcpp::IntegerVector indexes, const bool get_frames, const bool get_scans, const bool get_tofs, const bool get_intensities, const bool get_mzs, const bool get_inv_ion_mobilities, const bool get_retention_times);
-RcppExport SEXP _opentimsr_tdf_extract_frames(SEXP tdfSEXP, SEXP indexesSEXP, SEXP get_framesSEXP, SEXP get_scansSEXP, SEXP get_tofsSEXP, SEXP get_intensitiesSEXP, SEXP get_mzsSEXP, SEXP get_inv_ion_mobilitiesSEXP, SEXP get_retention_timesSEXP) {
+Rcpp::List tdf_extract_frames(const Rcpp::XPtr<TimsDataHandle> tdf, const Rcpp::IntegerVector indexes, const bool get_frames, const bool get_scans, const bool get_tofs, const bool get_intensities, const bool get_mzs, const bool get_inv_ion_mobilities, const bool get_retention_times, const bool get_raw_intensities);
+RcppExport SEXP _opentimsr_tdf_extract_frames(SEXP tdfSEXP, SEXP indexesSEXP, SEXP get_framesSEXP, SEXP get_scansSEXP, SEXP get_tofsSEXP, SEXP get_intensitiesSEXP, SEXP get_mzsSEXP, SEXP get_inv_ion_mobilitiesSEXP, SEXP get_retention_timesSEXP, SEXP get_raw_intensitiesSEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::RNGScope rcpp_rngScope_gen;
@@ -141,13 +141,14 @@ BEGIN_RCPP
     Rcpp::traits::input_parameter< const bool >::type get_mzs(get_mzsSEXP);
     Rcpp::traits::input_parameter< const bool >::type get_inv_ion_mobilities(get_inv_ion_mobilitiesSEXP);
     Rcpp::traits::input_parameter< const bool >::type get_retention_times(get_retention_timesSEXP);
-    rcpp_result_gen = Rcpp::wrap(tdf_extract_frames(tdf, indexes, get_frames, get_scans, get_tofs, get_intensities, get_mzs, get_inv_ion_mobilities, get_retention_times));
+    Rcpp::traits::input_parameter< const bool >::type get_raw_intensities(get_raw_intensitiesSEXP);
+    rcpp_result_gen = Rcpp::wrap(tdf_extract_frames(tdf, indexes, get_frames, get_scans, get_tofs, get_intensities, get_mzs, get_inv_ion_mobilities, get_retention_times, get_raw_intensities));
     return rcpp_result_gen;
 END_RCPP
 }
 // tdf_extract_frames_slice
-Rcpp::List tdf_extract_frames_slice(const Rcpp::XPtr<TimsDataHandle> tdf, const size_t start, const size_t end, const int32_t step, const bool get_frames, const bool get_scans, const bool get_tofs, const bool get_intensities, const bool get_mzs, const bool get_inv_ion_mobilities, const bool get_retention_times);
-RcppExport SEXP _opentimsr_tdf_extract_frames_slice(SEXP tdfSEXP, SEXP startSEXP, SEXP endSEXP, SEXP stepSEXP, SEXP get_framesSEXP, SEXP get_scansSEXP, SEXP get_tofsSEXP, SEXP get_intensitiesSEXP, SEXP get_mzsSEXP, SEXP get_inv_ion_mobilitiesSEXP, SEXP get_retention_timesSEXP) {
+Rcpp::List tdf_extract_frames_slice(const Rcpp::XPtr<TimsDataHandle> tdf, const size_t start, const size_t end, const int32_t step, const bool get_frames, const bool get_scans, const bool get_tofs, const bool get_intensities, const bool get_mzs, const bool get_inv_ion_mobilities, const bool get_retention_times, const bool get_raw_intensities);
+RcppExport SEXP _opentimsr_tdf_extract_frames_slice(SEXP tdfSEXP, SEXP startSEXP, SEXP endSEXP, SEXP stepSEXP, SEXP get_framesSEXP, SEXP get_scansSEXP, SEXP get_tofsSEXP, SEXP get_intensitiesSEXP, SEXP get_mzsSEXP, SEXP get_inv_ion_mobilitiesSEXP, SEXP get_retention_timesSEXP, SEXP get_raw_intensitiesSEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::RNGScope rcpp_rngScope_gen;
@@ -162,7 +163,8 @@ BEGIN_RCPP
     Rcpp::traits::input_parameter< const bool >::type get_mzs(get_mzsSEXP);
     Rcpp::traits::input_parameter< const bool >::type get_inv_ion_mobilities(get_inv_ion_mobilitiesSEXP);
     Rcpp::traits::input_parameter< const bool >::type get_retention_times(get_retention_timesSEXP);
-    rcpp_result_gen = Rcpp::wrap(tdf_extract_frames_slice(tdf, start, end, step, get_frames, get_scans, get_tofs, get_intensities, get_mzs, get_inv_ion_mobilities, get_retention_times));
+    Rcpp::traits::input_parameter< const bool >::type get_raw_intensities(get_raw_intensitiesSEXP);
+    rcpp_result_gen = Rcpp::wrap(tdf_extract_frames_slice(tdf, start, end, step, get_frames, get_scans, get_tofs, get_intensities, get_mzs, get_inv_ion_mobilities, get_retention_times, get_raw_intensities));
     return rcpp_result_gen;
 END_RCPP
 }
@@ -223,8 +225,8 @@ static const R_CallMethodDef CallEntries[] = {
     {"_opentimsr_tdf_get_range", (DL_FUNC) &_opentimsr_tdf_get_range, 4},
     {"_opentimsr_tdf_get_indexes", (DL_FUNC) &_opentimsr_tdf_get_indexes, 2},
     {"_opentimsr_tdf_get_range_noend", (DL_FUNC) &_opentimsr_tdf_get_range_noend, 3},
-    {"_opentimsr_tdf_extract_frames", (DL_FUNC) &_opentimsr_tdf_extract_frames, 9},
-    {"_opentimsr_tdf_extract_frames_slice", (DL_FUNC) &_opentimsr_tdf_extract_frames_slice, 11},
+    {"_opentimsr_tdf_extract_frames", (DL_FUNC) &_opentimsr_tdf_extract_frames, 10},
+    {"_opentimsr_tdf_extract_frames_slice", (DL_FUNC) &_opentimsr_tdf_extract_frames_slice, 12},
     {"_opentimsr_tdf_extract_separate_frames", (DL_FUNC) &_opentimsr_tdf_extract_separate_frames, 3},
     {"_opentimsr_tdf_set_mz_lookup_frame", (DL_FUNC) &_opentimsr_tdf_set_mz_lookup_frame, 2},
     {"_opentimsr_tdf_set_inv_ion_mobility_lookup_frame", (DL_FUNC) &_opentimsr_tdf_set_inv_ion_mobility_lookup_frame, 2},

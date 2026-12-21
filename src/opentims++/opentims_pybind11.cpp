@@ -275,7 +275,8 @@ std::tuple<
     std::vector<py::array_t<uint32_t> >,
     std::vector<py::array_t<double> >,
     std::vector<py::array_t<double> >,
-    std::vector<py::array_t<double> >
+    std::vector<py::array_t<double> >,
+    std::vector<py::array_t<uint32_t> >
 >
 extract_separate_frames(
     TimsDataHandle& dh,
@@ -286,7 +287,8 @@ extract_separate_frames(
     bool get_intensities,
     bool get_mzs,
     bool get_inv_ion_mobilities,
-    bool get_retention_times)
+    bool get_retention_times,
+    bool get_raw_intensities)
 {
     std::vector<py::array_t<uint32_t> > frame_ids;
     std::vector<py::array_t<uint32_t> > scan_ids;
@@ -295,6 +297,7 @@ extract_separate_frames(
     std::vector<py::array_t<double> > mzs;
     std::vector<py::array_t<double> > inv_ion_mobilities;
     std::vector<py::array_t<double> > retention_times;
+    std::vector<py::array_t<uint32_t> > raw_intensities;
 
     const size_t no_frames = frames_to_get.size();
 
@@ -305,6 +308,7 @@ extract_separate_frames(
     if(get_mzs) mzs.reserve(no_frames);
     if(get_inv_ion_mobilities) inv_ion_mobilities.reserve(no_frames);
     if(get_retention_times) retention_times.reserve(no_frames);
+    if(get_raw_intensities) raw_intensities.reserve(no_frames);
 
     for(uint32_t frame_id_to_get : frames_to_get)
     {
@@ -318,17 +322,25 @@ extract_separate_frames(
         if(get_mzs) mzs.push_back(py::array_t<double, py::array::c_style>(size));
         if(get_inv_ion_mobilities) inv_ion_mobilities.push_back(py::array_t<double, py::array::c_style>(size));
         if(get_retention_times) retention_times.push_back(py::array_t<double, py::array::c_style>(size));
+        if(get_raw_intensities) raw_intensities.push_back(py::array_t<uint32_t, py::array::c_style>(size));
     }
 
-    dh.extract_frames(frames_to_get,
-                      extract_ptrs<uint32_t>(frame_ids, no_frames).get(),
-                      extract_ptrs<uint32_t>(scan_ids, no_frames).get(),
-                      extract_ptrs<uint32_t>(tofs, no_frames).get(),
-                      extract_ptrs<uint32_t>(intensities, no_frames).get(),
-                      extract_ptrs<double>(mzs, no_frames).get(),
-                      extract_ptrs<double>(inv_ion_mobilities, no_frames).get(),
-                      extract_ptrs<double>(retention_times, no_frames).get()
-                      );
+    const auto frame_id_ptrs = extract_ptrs<uint32_t>(frame_ids, no_frames);
+    const auto scan_id_ptrs = extract_ptrs<uint32_t>(scan_ids, no_frames);
+    const auto tof_ptrs = extract_ptrs<uint32_t>(tofs, no_frames);
+    const auto intensity_ptrs = extract_ptrs<uint32_t>(intensities, no_frames);
+    const auto mz_ptrs = extract_ptrs<double>(mzs, no_frames);
+    const auto inv_ion_mobility_ptrs = extract_ptrs<double>(inv_ion_mobilities, no_frames);
+    const auto retention_time_ptrs = extract_ptrs<double>(retention_times, no_frames);
+    const auto raw_intensity_ptrs = extract_ptrs<uint32_t>(raw_intensities, no_frames);
+    auto element = [](const auto& ptrs, size_t i) { return ptrs ? ptrs[i] : nullptr; };
+    std::vector<TimsDataHandle::FrameOutput> outputs(no_frames);
+    for(size_t i = 0; i < no_frames; i++)
+        outputs[i] = TimsDataHandle::FrameOutput{
+            element(frame_id_ptrs, i), element(scan_id_ptrs, i), element(tof_ptrs, i),
+            element(intensity_ptrs, i), element(mz_ptrs, i), element(inv_ion_mobility_ptrs, i),
+            element(retention_time_ptrs, i), element(raw_intensity_ptrs, i)};
+    dh.decode_frames(frames_to_get.data(), no_frames, outputs);
 
     return {
         frame_ids,
@@ -337,7 +349,8 @@ extract_separate_frames(
         intensities,
         mzs,
         inv_ion_mobilities,
-        retention_times
+        retention_times,
+        raw_intensities
     };
 }
 
@@ -428,7 +441,8 @@ PYBIND11_MODULE(opentimspy_cpp, m) {
                 py::buffer& mzs,
                 py::buffer& inv_ion_mobilities,
                 py::buffer& retention_times,
-                bool huge_pages)
+                bool huge_pages,
+                py::buffer& raw_intensities)
                 {
                     const size_t n = dh.no_peaks_in_frames(frames.data(), frames.size());
                     std::optional<ScopedNoOutputHugePages> no_huge_pages;
@@ -437,13 +451,15 @@ PYBIND11_MODULE(opentimspy_cpp, m) {
                     dh.extract_frames(
                         frames.data(),
                         frames.size(),
-                        get_ptr<uint32_t>(frame_ids, "frame", n),
-                        get_ptr<uint32_t>(scan_ids, "scan", n),
-                        get_ptr<uint32_t>(tofs, "tof", n),
-                        get_ptr<uint32_t>(intensities, "intensity", n),
-                        get_ptr<double>(mzs, "mz", n),
-                        get_ptr<double>(inv_ion_mobilities, "inv_ion_mobility", n),
-                        get_ptr<double>(retention_times, "retention_time", n)
+                        PeakColumns{
+                            get_ptr<uint32_t>(frame_ids, "frame", n),
+                            get_ptr<uint32_t>(scan_ids, "scan", n),
+                            get_ptr<uint32_t>(tofs, "tof", n),
+                            get_ptr<uint32_t>(intensities, "intensity", n),
+                            get_ptr<double>(mzs, "mz", n),
+                            get_ptr<double>(inv_ion_mobilities, "inv_ion_mobility", n),
+                            get_ptr<double>(retention_times, "retention_time", n),
+                            get_ptr<uint32_t>(raw_intensities, "raw_intensity", n)}
                     );
                 },
             py::arg("frames"),
@@ -454,7 +470,8 @@ PYBIND11_MODULE(opentimspy_cpp, m) {
             py::arg("mz"),
             py::arg("inv_ion_mobility"),
             py::arg("retention_time"),
-            py::arg("huge_pages") = true
+            py::arg("huge_pages") = true,
+            py::arg("raw_intensity") = py::array_t<uint32_t>(0)
         )
         .def("extract_frames_slice",
             [](TimsDataHandle& dh, size_t start, size_t end, size_t step, py::buffer& result_b, bool huge_pages)
@@ -478,23 +495,29 @@ PYBIND11_MODULE(opentimspy_cpp, m) {
             py::buffer& mzs,
             py::buffer& inv_ion_mobilities,
             py::buffer& retention_times,
-            bool huge_pages)
+            bool huge_pages,
+            py::buffer& raw_intensities)
             {
-            const size_t n = dh.no_peaks_in_slice(start, end, step);
+            const size_t n = dh.no_peaks_in_slice(start, end, step);   // throws if step is 0
             std::optional<ScopedNoOutputHugePages> no_huge_pages;
             if(!huge_pages)
                 no_huge_pages.emplace();
-            dh.extract_frames_slice(
-                start,
-                end,
-                step,
-                get_ptr<uint32_t>(frame_ids, "frame", n),
-                get_ptr<uint32_t>(scan_ids, "scan", n),
-                get_ptr<uint32_t>(tofs, "tof", n),
-                get_ptr<uint32_t>(intensities, "intensity", n),
-                get_ptr<double>(mzs, "mz", n),
-                get_ptr<double>(inv_ion_mobilities, "inv_ion_mobility", n),
-                get_ptr<double>(retention_times, "retention_time", n)
+            // The frames extract_frames_slice() takes, with its uint32 bounds.
+            std::vector<uint32_t> ids;
+            for(uint64_t id = static_cast<uint32_t>(start); id < static_cast<uint32_t>(end); id += static_cast<uint32_t>(step))
+                ids.push_back(static_cast<uint32_t>(id));
+            dh.extract_frames(
+                ids.data(),
+                ids.size(),
+                PeakColumns{
+                    get_ptr<uint32_t>(frame_ids, "frame", n),
+                    get_ptr<uint32_t>(scan_ids, "scan", n),
+                    get_ptr<uint32_t>(tofs, "tof", n),
+                    get_ptr<uint32_t>(intensities, "intensity", n),
+                    get_ptr<double>(mzs, "mz", n),
+                    get_ptr<double>(inv_ion_mobilities, "inv_ion_mobility", n),
+                    get_ptr<double>(retention_times, "retention_time", n),
+                    get_ptr<uint32_t>(raw_intensities, "raw_intensity", n)}
             );
         },
             py::arg("start"),
@@ -507,7 +530,8 @@ PYBIND11_MODULE(opentimspy_cpp, m) {
             py::arg("mz"),
             py::arg("inv_ion_mobility"),
             py::arg("retention_time"),
-            py::arg("huge_pages") = true
+            py::arg("huge_pages") = true,
+            py::arg("raw_intensity") = py::array_t<uint32_t>(0)
         )
         .def("sum_intensity_in_tof_ranges",
             [](
@@ -541,7 +565,10 @@ PYBIND11_MODULE(opentimspy_cpp, m) {
             py::arg("tof_stop"),
             py::arg("min_intensity")
         )
-        .def("extract_separate_frames", &extract_separate_frames)
+        .def("extract_separate_frames", &extract_separate_frames,
+             py::arg("frames"), py::arg("frame"), py::arg("scan"), py::arg("tof"), py::arg("intensity"),
+             py::arg("mz"), py::arg("inv_ion_mobility"), py::arg("retention_time"),
+             py::arg("raw_intensity") = false)
         .def("per_frame_TIC",
             [](
                 TimsDataHandle& dh,

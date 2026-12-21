@@ -219,7 +219,8 @@ Rcpp::List tdf_extract_frames(
     const bool get_intensities = true,
     const bool get_mzs = true,
     const bool get_inv_ion_mobilities = true,
-    const bool get_retention_times = true)
+    const bool get_retention_times = true,
+    const bool get_raw_intensities = false)
 {
     TimsDataHandle& tdh = *tdf;
 
@@ -236,18 +237,11 @@ Rcpp::List tdf_extract_frames(
     double* mzs = out.add_double("mz", peaks_no, get_mzs);
     double* inv_ion_mobilities = out.add_double("inv_ion_mobility", peaks_no, get_inv_ion_mobilities);
     double* retention_times = out.add_double("retention_time", peaks_no, get_retention_times);
+    uint32_t* raw_intensities = out.add_uint32("raw_intensity", peaks_no, get_raw_intensities);
 
-    tdh.extract_frames(
-        v.data(),
-        v.size(),
-        frames,
-        scans,
-        tofs,
-        intensities,
-        mzs,
-        inv_ion_mobilities,
-        retention_times
-    );
+    tdh.extract_frames(v.data(), v.size(),
+                       PeakColumns{frames, scans, tofs, intensities, mzs, inv_ion_mobilities, retention_times,
+                                   raw_intensities});
 
     return out.list();
 }
@@ -266,7 +260,8 @@ Rcpp::List tdf_extract_frames_slice(
     const bool get_intensities = true,
     const bool get_mzs = true,
     const bool get_inv_ion_mobilities = true,
-    const bool get_retention_times = true)
+    const bool get_retention_times = true,
+    const bool get_raw_intensities = false)
 {
     TimsDataHandle& tdh = *tdf;
 
@@ -281,19 +276,16 @@ Rcpp::List tdf_extract_frames_slice(
     double* mzs = out.add_double("mz", peaks_no, get_mzs);
     double* inv_ion_mobilities = out.add_double("inv_ion_mobility", peaks_no, get_inv_ion_mobilities);
     double* retention_times = out.add_double("retention_time", peaks_no, get_retention_times);
+    uint32_t* raw_intensities = out.add_uint32("raw_intensity", peaks_no, get_raw_intensities);
 
-    tdh.extract_frames_slice(
-        start,
-        end,
-        step,
-        frames,
-        scans,
-        tofs,
-        intensities,
-        mzs,
-        inv_ion_mobilities,
-        retention_times
-    );
+    // The frames extract_frames_slice() takes, with its uint32 bounds (no_peaks_in_slice
+    // above has rejected a step of 0).
+    std::vector<uint32_t> ids;
+    for(uint64_t id = static_cast<uint32_t>(start); id < static_cast<uint32_t>(end); id += static_cast<uint32_t>(step))
+        ids.push_back(static_cast<uint32_t>(id));
+    tdh.extract_frames(ids.data(), ids.size(),
+                       PeakColumns{frames, scans, tofs, intensities, mzs, inv_ion_mobilities, retention_times,
+                                   raw_intensities});
 
     return out.list();
 }
@@ -335,13 +327,13 @@ Rcpp::List tdf_extract_separate_frames(
     const bool get_mzs = wanted("mz");
     const bool get_inv_ion_mobilities = wanted("inv_ion_mobility");
     const bool get_retention_times = wanted("retention_time");
+    const bool get_raw_intensities = wanted("raw_intensity");
 
     const std::vector<uint32_t> ids(indexes.cbegin(), indexes.cend());
     const size_t no_frames = ids.size();
 
     // One set of R vectors per frame, which the core decodes into directly.
-    std::vector<uint32_t*> frame_ids(no_frames), scan_ids(no_frames), tofs(no_frames), intensities(no_frames);
-    std::vector<double*> mzs(no_frames), inv_ion_mobilities(no_frames), retention_times(no_frames);
+    std::vector<TimsDataHandle::FrameOutput> outputs(no_frames);
     std::vector<size_t> sizes(no_frames);
     Rcpp::List frames_columns(no_frames);
 
@@ -349,18 +341,19 @@ Rcpp::List tdf_extract_separate_frames(
     {
         sizes[ii] = tdh.get_frame(ids[ii]).num_peaks;
         RColumns out;
-        frame_ids[ii] = out.add_uint32("frame", sizes[ii], get_frames);
-        scan_ids[ii] = out.add_uint32("scan", sizes[ii], get_scans);
-        tofs[ii] = out.add_uint32("tof", sizes[ii], get_tofs);
-        intensities[ii] = out.add_uint32("intensity", sizes[ii], get_intensities);
-        mzs[ii] = out.add_double("mz", sizes[ii], get_mzs);
-        inv_ion_mobilities[ii] = out.add_double("inv_ion_mobility", sizes[ii], get_inv_ion_mobilities);
-        retention_times[ii] = out.add_double("retention_time", sizes[ii], get_retention_times);
+        PeakColumns& o = outputs[ii];
+        o.frame_ids = out.add_uint32("frame", sizes[ii], get_frames);
+        o.scan_ids = out.add_uint32("scan", sizes[ii], get_scans);
+        o.tofs = out.add_uint32("tof", sizes[ii], get_tofs);
+        o.intensities = out.add_uint32("intensity", sizes[ii], get_intensities);
+        o.mzs = out.add_double("mz", sizes[ii], get_mzs);
+        o.inv_ion_mobilities = out.add_double("inv_ion_mobility", sizes[ii], get_inv_ion_mobilities);
+        o.retention_times = out.add_double("retention_time", sizes[ii], get_retention_times);
+        o.raw_intensities = out.add_uint32("raw_intensity", sizes[ii], get_raw_intensities);
         frames_columns[ii] = out.list();
     }
 
-    tdh.extract_frames(ids, frame_ids.data(), scan_ids.data(), tofs.data(), intensities.data(),
-                       mzs.data(), inv_ion_mobilities.data(), retention_times.data());
+    tdh.decode_frames(ids.data(), no_frames, outputs);
 
     Rcpp::List result(no_frames);
     for(size_t ii = 0; ii < no_frames; ii++)

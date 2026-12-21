@@ -104,6 +104,8 @@ from opentimspy.opentims import (
     column_to_dtype,
     all_columns,
     all_columns_dtype,
+    extra_columns,
+    extra_columns_dtype,
     available_columns,
     pressure_compensation_strategy,
     conversion_method,

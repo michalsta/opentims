@@ -128,6 +128,9 @@ D.framesTIC() # Return combined intensity for each frame.
 # We consider the following columns:
 print(all_columns)
 # ('frame', 'scan', 'tof', 'intensity', 'mz', 'inv_ion_mobility', 'retention_time')
+# 'intensity' is corrected to a 100 ms accumulation time, as Bruker's software
+# reports it. The counts as stored are one more column, given only on request:
+# D.query(frames, columns=('tof', 'intensity', 'raw_intensity'))
 
 
 # Get a dict with data from frames 1, 5, and 67.

@@ -32,11 +32,18 @@ all_columns = (
     "inv_ion_mobility",
     "retention_time",
 )
+# Columns given on request only, outside the default selection (all_columns):
+# raw_intensity is the detector count as stored, without the correction to a
+# 100 ms accumulation time that "intensity" has.
+extra_columns = ("raw_intensity",)
+extra_columns_dtype = (np.uint32,)
 available_columns = (
     list(all_columns) if opentimspy.bruker_bridge_present else list(all_columns[:4])
-)
+) + list(extra_columns)
 all_columns_dtype = (np.uint32,) * 4 + (np.double,) * 3
-column_to_dtype = dict(zip(all_columns, all_columns_dtype))
+column_to_dtype = dict(
+    zip(all_columns + extra_columns, all_columns_dtype + extra_columns_dtype)
+)
 
 
 def _empty_arrays(specs):
@@ -78,7 +85,7 @@ def setup_opensource():
     of getting an error on data access.
     """
     opentimspy.opentimspy_cpp.setup_opensource()
-    available_columns[:] = list(all_columns)
+    available_columns[:] = list(all_columns) + list(extra_columns)
 
 
 SCANS_TYPE = npt.NDArray[np.uint32]
@@ -153,6 +160,9 @@ class OpenTIMS:
         self.peaks_cnt = self.handle.no_peaks_total()
         self.all_columns = all_columns
         self.all_columns_dtypes = all_columns_dtype
+        # What query() accepts: the default columns and the extra ones.
+        self.accepted_columns = all_columns + extra_columns
+        self.accepted_columns_dtypes = all_columns_dtype + extra_columns_dtype
 
     @property
     def min_inv_ion_mobility(self) -> float:
@@ -329,10 +339,10 @@ class OpenTIMS:
         return frames.astype(np.uint32)
 
     def _check_columns(self, columns) -> None:
-        unknown = [c for c in columns if c not in self.all_columns]
+        unknown = [c for c in columns if c not in self.accepted_columns]
         if unknown:
             raise ValueError(
-                f"Unknown column(s) {unknown}. Accepted column names: {self.all_columns}"
+                f"Unknown column(s) {unknown}. Accepted column names: {self.accepted_columns}"
             )
 
     def _get_empty_arrays(
@@ -345,7 +355,7 @@ class OpenTIMS:
 
         selected = [
             (col, dtype)
-            for col, dtype in zip(self.all_columns, self.all_columns_dtypes)
+            for col, dtype in zip(self.accepted_columns, self.accepted_columns_dtypes)
             if col in selected_columns
         ]
         filled = dict(
@@ -356,7 +366,7 @@ class OpenTIMS:
         )
         return {
             col: filled[col] if col in filled else np.empty(0, dtype=dtype)
-            for col, dtype in zip(self.all_columns, self.all_columns_dtypes)
+            for col, dtype in zip(self.accepted_columns, self.accepted_columns_dtypes)
         }
 
     def _sanitize_user_provided_arrays(
@@ -366,7 +376,7 @@ class OpenTIMS:
         check: bool = True,
     ) -> dict[str, npt.NDArray]:
         final_arrays = {}
-        for col, col_dtype in zip(self.all_columns, self.all_columns_dtypes):
+        for col, col_dtype in zip(self.accepted_columns, self.accepted_columns_dtypes):
             if col in arrays:
                 arr = arrays[col]
                 if check:
@@ -393,7 +403,7 @@ class OpenTIMS:
 
         Args:
             frames (int, iterable, None): Frames to choose. Passing an integer results in extracting that one frame. Default: all of them.
-            columns (tuple|str|dict): which columns to extract? Be default, provide a tuple with column name strings. If you provide one string, it will be a column. If you provide a dictionary, it should map column names to arrays you provide yourself for the outputs instead of having to trouble us. The latter makes sense if you want to store data on disk in a memory mapped files. We do check if your arrays match necessry column types and size.
+            columns (tuple|str|dict): which columns to extract? Default: all_columns, that is every column but the extra ones ("raw_intensity": intensities as stored, without the correction to a 100 ms accumulation time that "intensity" has; ask for it by name). Be default, provide a tuple with column name strings. If you provide one string, it will be a column. If you provide a dictionary, it should map column names to arrays you provide yourself for the outputs instead of having to trouble us. The latter makes sense if you want to store data on disk in a memory mapped files. We do check if your arrays match necessry column types and size.
             _sanitize (bool): if False, skip the Python-side checks of user-provided arrays. The C++ side still rejects arrays that have the wrong dtype, are read-only, non-contiguous or too short.
         Returns:
             dict: columns to numpy array mapping.
@@ -626,14 +636,15 @@ class OpenTIMS:
         self._check_columns(columns)
         # The result has one entry per frame, so decode each frame once.
         frame_ids = list(dict.fromkeys(frame_ids))
-        col_b = [col in columns for col in all_columns]
+        names = self.accepted_columns
+        col_b = [col in columns for col in names]
         A = self.handle.extract_separate_frames(frame_ids, *col_b)
         ret = {}
         for ii in range(len(frame_ids)):
             X = {}
-            for jj in range(len(all_columns)):
+            for jj in range(len(names)):
                 if col_b[jj]:
-                    X[all_columns[jj]] = A[jj][ii]
+                    X[names[jj]] = A[jj][ii]
             ret[frame_ids[ii]] = X
         return ret
 

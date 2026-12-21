@@ -11,7 +11,9 @@ query(opentims, frames, columns = all_columns)
 
 \item{frames}{Vector of frame numbers to extract.}
 
-\item{columns}{Vector of columns to extract. Defaults to all columns.}
+\item{columns}{Vector of columns to extract. Defaults to all columns but
+'raw_intensity': the intensities as stored, which 'intensity' gives corrected
+to a 100 ms accumulation time. Ask for it by name.}
 }
 \value{
 data.frame with selected columns.

@@ -11,7 +11,8 @@ get_separate_frames(opentims, frames, columns = all_columns)
 
 \item{frames}{Vector of frame numbers to extract.}
 
-\item{columns}{Vector of columns to extract. Defaults to all columns.}
+\item{columns}{Vector of columns to extract. Defaults to all columns but
+'raw_intensity' (see \code{\link{query}}).}
 }
 \value{
 A named list of data.frames, one per distinct frame, in order of

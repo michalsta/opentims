@@ -28,7 +28,9 @@ What is there:
 - frame metadata: `frames()`, `frame(id)`, `min_frame_id()`, `max_frame_id()`, ...;
 - extraction of any subset of the columns frame, scan, tof, intensity, mz,
   inv_ion_mobility and retention_time: `query`, `query_slice`, `query_all`, or into
-  your own buffers with `extract_into`; multithreaded (`set_num_threads`);
+  your own buffers with `extract_into`; multithreaded (`set_num_threads`).
+  `intensity` is corrected to a 100 ms accumulation time; `Columns::RAW_INTENSITY`
+  (not part of `Columns::ALL`) gives the counts as stored;
 - `frames_tic()`, `sum_intensity_in_tof_ranges(...)`;
 - `for_each_peak` / `try_for_each_peak`: visit the peaks of a frame without storing them;
 - the converters: `tof_to_mz`, `mz_to_tof`, `scan_to_inv_mobility`, `inv_mobility_to_scan`;

@@ -23,8 +23,22 @@ Each release's section becomes the notes of its GitHub release, and
   caller's own, `Workspace` holds a decompression buffer and zstd context, and
   `extract_into_with` and `for_each_peak_with` decode on the calling thread
   with it.
+- `Columns::RAW_INTENSITY` (`Peaks::raw_intensity`, `PeakBuffers::raw_intensity`):
+  intensities as stored, without the accumulation-time correction. Not part of
+  `Columns::ALL`.
 
 ### Core
+
+- A `raw_intensities` column: intensities as stored, without the correction to
+  a 100 ms accumulation time (raw * 100 / AccumulationTime, rounded) that
+  `intensities` has, which makes intensities of frames with different
+  accumulation times comparable but is not the detector's count. Either, both
+  or neither may be extracted; with both, each peak is decoded once. Requested
+  through `PeakColumns`, a struct of output columns (`TimsDataHandle::FrameOutput`
+  is now its alias, with the new member last, so brace-initialisation by
+  position still compiles), by new overloads `extract_frames(ids, n, columns)`
+  and `TimsFrame::save_to_buffs(columns, buffer, ctx)`, and by
+  `decode_frames`. The existing signatures are unchanged.
 
 - A `TimsDataHandle` may be used by several threads at once for extraction,
   `per_frame_TIC`, `sum_intensity_in_tof_ranges` and conversion. Before,
@@ -107,6 +121,12 @@ Each release's section becomes the notes of its GitHub release, and
 
 ### Python
 
+- A `raw_intensity` column: intensities as stored, without the correction to
+  a 100 ms accumulation time that `intensity` has. Given only on request
+  (`columns=(..., "raw_intensity")`), by `query`, `query_iter`, `rt_query` and
+  `get_separate_frames`: it is not in `all_columns`, the default selection,
+  but in the new `extra_columns`, and in `available_columns` and
+  `column_to_dtype`.
 - `opentimspy.simd_level()`, `simd_levels_available()` and
   `set_simd_level(name)` report and choose the decoder's instruction set
   level.
@@ -147,6 +167,11 @@ Each release's section becomes the notes of its GitHub release, and
 
 ### R
 
+- A `raw_intensity` column: intensities as stored, without the correction to
+  a 100 ms accumulation time that `intensity` has. Given only when named in
+  `columns` (it is not among the default columns), by `query`, `query_slice`,
+  `rt_query` and `get_separate_frames`. As `intensity`, it is stored in R's
+  32-bit integers.
 - Indexing an `OpenTIMS` object (`D[frames]`) converts the frames to doubles
   on the worker threads, frame by frame: 1.4x faster on one thread, 2-3x on
   several.

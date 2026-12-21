@@ -109,6 +109,7 @@ struct Columns
 {
     std::vector<uint32_t> frame, scan, tof, intensity;
     std::vector<double> mz, inv_ion_mobility, retention_time;
+    std::vector<uint32_t> raw_intensity;   // as stored, before the AccumulationTime correction
 
     size_t size() const { return frame.size(); }
     void resize(size_t n);

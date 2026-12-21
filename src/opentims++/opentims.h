@@ -55,6 +55,25 @@
 
 class TimsDataHandle;
 
+//! Output columns for extracted peaks; nullptr for a column not wanted.
+/**
+ * One value per peak in each column present. intensities are corrected to a 100 ms
+ * accumulation time (raw * 100 / AccumulationTime, rounded), as everywhere in
+ * OpenTIMS; raw_intensities are the detector counts as stored in the file. Either,
+ * both or neither may be requested.
+ */
+struct PeakColumns
+{
+    uint32_t* frame_ids = nullptr;
+    uint32_t* scan_ids = nullptr;
+    uint32_t* tofs = nullptr;
+    uint32_t* intensities = nullptr;
+    double* mzs = nullptr;
+    double* inv_ion_mobilities = nullptr;
+    double* retention_times = nullptr;
+    uint32_t* raw_intensities = nullptr;   // last: brace-initialisation by position stays valid
+};
+
 int tims_sql_callback(void* out, int cols, char** row, char** colnames);
 
 class TimsFrame
@@ -124,7 +143,9 @@ class TimsFrame
     };
 
     // Decodes the next n peaks of a decompressed frame into scan_ids (may be
-    // null), tofs and intensities (corrected), and advances the cursor. The only
+    // null), tofs, intensities (corrected) and raw_intensities (as stored), and
+    // advances the cursor. At least one of the two intensity columns must be
+    // given; scan_ids, intensities or raw_intensities may be null. The only
     // code that knows the decompressed layout:
     // first num_scans words are scan headers; header s+1 holds twice the number
     // of peaks in scan s (header 0 and the last scan's count are implicit). Peak
@@ -141,7 +162,7 @@ class TimsFrame
 
     void decode_run(const DecompressedView& data, PeakCursor& cursor,
                     uint32_t* scan_ids, uint32_t* tofs, uint32_t* intensities, uint32_t n,
-                    ScanRuns* runs = nullptr) const;
+                    ScanRuns* runs = nullptr, uint32_t* raw_intensities = nullptr) const;
 
     // Calls visit(scan_id, tof, corrected_intensity) for every peak of a decompressed
     // frame, in storage order.
@@ -152,21 +173,9 @@ class TimsFrame
 
     // Writes the requested columns (null pointers are skipped). `stream`: with
     // stores that bypass the caches, for outputs far larger than them.
-    void decode(const DecompressedView& data,
-                uint32_t* frame_ids,
-                uint32_t* scan_ids,
-                uint32_t* tofs,
-                uint32_t* intensities,
-                double* mzs,
-                double* inv_ion_mobilities,
-                double* retention_times,
-                bool stream = false) const;
-    void decode_fused(const DecompressedView& data,
-                      uint32_t* frame_ids, uint32_t* scan_ids, uint32_t* tofs, uint32_t* intensities,
-                      double* mzs, double* inv_ion_mobilities, double* retention_times, bool stream) const;
-    void decode_by_columns(const DecompressedView& data,
-                           uint32_t* frame_ids, uint32_t* scan_ids, uint32_t* tofs, uint32_t* intensities,
-                           double* mzs, double* inv_ion_mobilities, double* retention_times) const;
+    void decode(const DecompressedView& data, const PeakColumns& out, bool stream = false) const;
+    void decode_fused(const DecompressedView& data, const PeakColumns& out, bool stream) const;
+    void decode_by_columns(const DecompressedView& data, PeakColumns out) const;
 
     const uint64_t tims_bin_offset; ///< Byte offset of the compressed frame within analysis.tdf_bin
 
@@ -301,6 +310,15 @@ public:
                        double* mzs,
                        double* inv_ion_mobilities,
                        double* retention_times,
+                       char* decompression_buffer,
+                       ZSTD_DCtx* decomp_ctx) const;
+
+    //! Retrieve the MS peak data held by the frame into the given columns; thread-safe.
+    /**
+     * As the overload above, with the columns in a PeakColumns: the only way to get
+     * raw_intensities. Each column present must hold num_peaks values.
+     */
+    void save_to_buffs(const PeakColumns& columns,
                        char* decompression_buffer,
                        ZSTD_DCtx* decomp_ctx) const;
 
@@ -625,6 +643,17 @@ public:
                               double* inv_ion_mobilities,
                               double* retention_times);
 
+    //! Extract a subset of frames, selected by indexes, into contiguous columns.
+    /**
+     * As the overloads taking one pointer per column, with the columns in a
+     * PeakColumns: the only way to get raw_intensities. Each column present must
+     * hold no_peaks_in_frames(indexes, no_indexes) values; frame after frame, in
+     * the order of indexes.
+     */
+    void extract_frames(const uint32_t* indexes,
+                        size_t no_indexes,
+                        const PeakColumns& columns);
+
     //! Extract a subset of frames, selected by indexes, filling provided buffers with MS peak data.
     /**
      * The data is saved to the passed arrays of buffers - if some of this data is unnecessary, then
@@ -656,16 +685,7 @@ public:
     void allocate_buffers();
 
     //! Output buffers for one requested frame; nullptr for columns not wanted.
-    struct FrameOutput
-    {
-        uint32_t* frame_ids;
-        uint32_t* scan_ids;
-        uint32_t* tofs;
-        uint32_t* intensities;
-        double* mzs;
-        double* inv_ion_mobilities;
-        double* retention_times;
-    };
+    using FrameOutput = PeakColumns;
 
 private:
     // Calls visit(k, worker, frame, buffer, ctx) for k in [0, no_indexes) on n_threads
@@ -693,6 +713,9 @@ public:
                        const std::vector<FrameOutput>& outputs);
 
     // Decode frames into contiguous output columns, in parallel when possible.
+    void extract_frames_contiguous(const uint32_t* indexes,
+                                   size_t no_indexes,
+                                   const PeakColumns& columns);
     void extract_frames_contiguous(const uint32_t* indexes,
                                    size_t no_indexes,
                                    uint32_t* frame_ids,

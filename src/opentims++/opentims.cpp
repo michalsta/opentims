@@ -179,11 +179,12 @@ void TimsFrame::save_to_buffs(uint32_t* frame_ids,
     if(num_scans == 0)
         throw_corrupted_frame(id, "has peaks, but no scans");
 
+    const PeakColumns out{frame_ids, scan_ids, tofs, intensities, mzs, inv_ion_mobilities, retention_times};
     if(cached.bytes0 != nullptr)
-        decode(cached, frame_ids, scan_ids, tofs, intensities, mzs, inv_ion_mobilities, retention_times);
+        decode(cached, out);
     else
         decode(decompress_into(parent_tdh.decompression_buffer.get(), decomp_ctx != nullptr ? decomp_ctx : parent_tdh.zstd_dctx.get()),
-               frame_ids, scan_ids, tofs, intensities, mzs, inv_ion_mobilities, retention_times);
+               out);
 }
 
 void TimsFrame::save_to_buffs(uint32_t* frame_ids,
@@ -195,6 +196,12 @@ void TimsFrame::save_to_buffs(uint32_t* frame_ids,
                               double* retention_times,
                               char* decompression_buffer,
                               ZSTD_DCtx* decomp_ctx) const
+{
+    save_to_buffs(PeakColumns{frame_ids, scan_ids, tofs, intensities, mzs, inv_ion_mobilities, retention_times},
+                  decompression_buffer, decomp_ctx);
+}
+
+void TimsFrame::save_to_buffs(const PeakColumns& columns, char* decompression_buffer, ZSTD_DCtx* decomp_ctx) const
 {
     if(num_peaks == 0)
         return;
@@ -215,20 +222,30 @@ void TimsFrame::save_to_buffs(uint32_t* frame_ids,
             throw std::bad_alloc();
         decomp_ctx = own_ctx.get();
     }
-    decode(decompress_into(decompression_buffer, decomp_ctx),
-           frame_ids, scan_ids, tofs, intensities, mzs, inv_ion_mobilities, retention_times);
+    decode(decompress_into(decompression_buffer, decomp_ctx), columns);
 }
 
 void TimsFrame::decode_run(const DecompressedView& data, PeakCursor& cursor,
                            uint32_t* scan_ids, uint32_t* tofs, uint32_t* intensities, uint32_t n,
-                           ScanRuns* runs) const
+                           ScanRuns* runs, uint32_t* raw_intensities) const
 {
     const opentims_simd::DecodeKernels& kernels = opentims_simd::decode_kernels();
 
     const size_t word = num_scans + 2 * size_t(cursor.peak);
-    kernels.unshuffle_correct(tofs, intensities,
-                              data.bytes0 + word, data.bytes1 + word, data.bytes2 + word, data.bytes3 + word,
-                              n, intensity_correction);
+    if(raw_intensities == nullptr)
+        kernels.unshuffle_correct(tofs, intensities,
+                                  data.bytes0 + word, data.bytes1 + word, data.bytes2 + word, data.bytes3 + word,
+                                  n, intensity_correction);
+    else
+    {
+        kernels.unshuffle_pairs(tofs, raw_intensities,
+                                data.bytes0 + word, data.bytes1 + word, data.bytes2 + word, data.bytes3 + word, n);
+        if(intensities != nullptr)
+        {
+            std::copy_n(raw_intensities, n, intensities);
+            kernels.correct_intensities(intensities, n, intensity_correction);
+        }
+    }
 
     // Moves the cursor to the next scan, reading its peak count from the headers.
     auto next_scan = [&]
@@ -283,34 +300,27 @@ void TimsFrame::decode_run(const DecompressedView& data, PeakCursor& cursor,
             next_scan();
 }
 
-void TimsFrame::decode(const DecompressedView& data,
-                       uint32_t* frame_ids,
-                       uint32_t* scan_ids,
-                       uint32_t* tofs,
-                       uint32_t* intensities,
-                       double* mzs,
-                       double* inv_ion_mobilities,
-                       double* retention_times,
-                       bool stream) const
+void TimsFrame::decode(const DecompressedView& data, const PeakColumns& out, bool stream) const
 {
     Tof2MzConverter& tof2mz = *parent_tdh.tof2mz_converter;
     Scan2InvIonMobilityConverter& scan2im = *parent_tdh.scan2inv_ion_mobility_converter;
-    if((mzs == nullptr || tof2mz.cheap_to_call()) && (inv_ion_mobilities == nullptr || scan2im.cheap_to_call()))
-        decode_fused(data, frame_ids, scan_ids, tofs, intensities, mzs, inv_ion_mobilities, retention_times, stream);
+    if((out.mzs == nullptr || tof2mz.cheap_to_call()) && (out.inv_ion_mobilities == nullptr || scan2im.cheap_to_call()))
+        decode_fused(data, out, stream);
     else
-        decode_by_columns(data, frame_ids, scan_ids, tofs, intensities, mzs, inv_ion_mobilities, retention_times);
+        decode_by_columns(data, out);
 }
 
-void TimsFrame::decode_fused(const DecompressedView& data,
-                             uint32_t* frame_ids,
-                             uint32_t* scan_ids,
-                             uint32_t* tofs,
-                             uint32_t* intensities,
-                             double* mzs,
-                             double* inv_ion_mobilities,
-                             double* retention_times,
-                             bool stream) const
+void TimsFrame::decode_fused(const DecompressedView& data, const PeakColumns& out, bool stream) const
 {
+    uint32_t* const frame_ids = out.frame_ids;
+    uint32_t* const scan_ids = out.scan_ids;
+    uint32_t* const tofs = out.tofs;
+    uint32_t* const intensities = out.intensities;
+    uint32_t* const raw_intensities = out.raw_intensities;
+    double* const mzs = out.mzs;
+    double* const inv_ion_mobilities = out.inv_ion_mobilities;
+    double* const retention_times = out.retention_times;
+
     // A chunk of peaks at a time, in L1: decoded, then converted (m/z per peak,
     // 1/K0 once per scan), then each requested column written to its output
     // once - with stores that bypass the caches if `stream`, for outputs far
@@ -320,7 +330,7 @@ void TimsFrame::decode_fused(const DecompressedView& data,
     Scan2InvIonMobilityConverter& scan2im = *parent_tdh.scan2inv_ion_mobility_converter;
 
     constexpr uint32_t chunk_size = 1024;
-    uint32_t c_scans[chunk_size], c_tofs[chunk_size], c_intensities[chunk_size];
+    uint32_t c_scans[chunk_size], c_tofs[chunk_size], c_intensities[chunk_size], c_raw[chunk_size];
     uint32_t run_scans[chunk_size], run_lengths[chunk_size];
     double c_doubles[chunk_size];
     ScanRuns runs{run_scans, run_lengths, 0};
@@ -334,9 +344,12 @@ void TimsFrame::decode_fused(const DecompressedView& data,
         // Without streaming, decode straight into the outputs present.
         uint32_t* d_scans = (!stream && scan_ids != nullptr) ? scan_ids + at : c_scans;
         uint32_t* d_tofs = (!stream && tofs != nullptr) ? tofs + at : c_tofs;
-        uint32_t* d_intensities = (!stream && intensities != nullptr) ? intensities + at : c_intensities;
+        // Corrected intensities are decoded somewhere unless only raw ones are wanted.
+        uint32_t* d_intensities = intensities == nullptr ? (raw_intensities == nullptr ? c_intensities : nullptr)
+                                : !stream ? intensities + at : c_intensities;
+        uint32_t* d_raw = raw_intensities == nullptr ? nullptr : !stream ? raw_intensities + at : c_raw;
         decode_run(data, cursor, scan_ids != nullptr ? d_scans : nullptr, d_tofs, d_intensities, n,
-                   inv_ion_mobilities != nullptr ? &runs : nullptr);
+                   inv_ion_mobilities != nullptr ? &runs : nullptr, d_raw);
         if(stream)
         {
             if(scan_ids != nullptr)
@@ -345,6 +358,8 @@ void TimsFrame::decode_fused(const DecompressedView& data,
                 kernels.stream_copy32(tofs + at, c_tofs, n);
             if(intensities != nullptr)
                 kernels.stream_copy32(intensities + at, c_intensities, n);
+            if(raw_intensities != nullptr)
+                kernels.stream_copy32(raw_intensities + at, c_raw, n);
         }
         if(mzs != nullptr)
         {
@@ -389,15 +404,17 @@ void TimsFrame::decode_fused(const DecompressedView& data,
         kernels.stream_fence();
 }
 
-void TimsFrame::decode_by_columns(const DecompressedView& data,
-                                  uint32_t* frame_ids,
-                                  uint32_t* scan_ids,
-                                  uint32_t* tofs,
-                                  uint32_t* intensities,
-                                  double* mzs,
-                                  double* inv_ion_mobilities,
-                                  double* retention_times) const
+void TimsFrame::decode_by_columns(const DecompressedView& data, PeakColumns out) const
 {
+    uint32_t* const frame_ids = out.frame_ids;
+    uint32_t* scan_ids = out.scan_ids;
+    uint32_t* tofs = out.tofs;
+    uint32_t* intensities = out.intensities;
+    uint32_t* const raw_intensities = out.raw_intensities;
+    double* const mzs = out.mzs;
+    double* const inv_ion_mobilities = out.inv_ion_mobilities;
+    double* const retention_times = out.retention_times;
+
     // For converters that call Bruker's library: once per frame, as it takes a lock.
     std::unique_ptr<uint32_t[]> scan_ids_hndl;
     std::unique_ptr<uint32_t[]> tofs_hndl;
@@ -413,7 +430,7 @@ void TimsFrame::decode_by_columns(const DecompressedView& data,
         tofs_hndl = std::make_unique<uint32_t[]>(num_peaks);
         tofs = tofs_hndl.get();
     }
-    if(intensities == nullptr)
+    if(intensities == nullptr && raw_intensities == nullptr)
     {
         intensities_hndl = std::make_unique<uint32_t[]>(num_peaks);
         intensities = intensities_hndl.get();
@@ -427,7 +444,9 @@ void TimsFrame::decode_by_columns(const DecompressedView& data,
     {
         const uint32_t at = cursor.peak;
         const uint32_t n = std::min(chunk_size, nnum_peaks - at);
-        decode_run(data, cursor, scan_ids == nullptr ? nullptr : scan_ids + at, tofs + at, intensities + at, n);
+        decode_run(data, cursor, scan_ids == nullptr ? nullptr : scan_ids + at, tofs + at,
+                   intensities == nullptr ? nullptr : intensities + at, n, nullptr,
+                   raw_intensities == nullptr ? nullptr : raw_intensities + at);
     }
 
     if(mzs != nullptr)
@@ -721,6 +740,14 @@ void TimsDataHandle::extract_frames(const uint32_t* indexes,
 }
 
 
+void TimsDataHandle::extract_frames(const uint32_t* indexes,
+                                    size_t no_indexes,
+                                    const PeakColumns& columns)
+{
+    extract_frames_contiguous(indexes, no_indexes, columns);
+}
+
+
 void TimsDataHandle::extract_frames_slice(uint32_t start,
                                           uint32_t end,
                                           uint32_t step,
@@ -789,32 +816,42 @@ void TimsDataHandle::extract_frames_contiguous(const uint32_t* indexes,
                                                double* inv_ion_mobilities,
                                                double* retention_times)
 {
+    extract_frames_contiguous(indexes, no_indexes,
+                              PeakColumns{frame_ids, scan_ids, tofs, intensities, mzs, inv_ion_mobilities, retention_times});
+}
+
+void TimsDataHandle::extract_frames_contiguous(const uint32_t* indexes,
+                                               size_t no_indexes,
+                                               const PeakColumns& c)
+{
     // Each frame's peaks start where the previous frame's end.
     std::vector<FrameOutput> outputs(no_indexes);
     size_t offset = 0;
     for(size_t ii = 0; ii < no_indexes; ii++)
     {
         outputs[ii] = FrameOutput{
-            offset_or_null(frame_ids, offset),
-            offset_or_null(scan_ids, offset),
-            offset_or_null(tofs, offset),
-            offset_or_null(intensities, offset),
-            offset_or_null(mzs, offset),
-            offset_or_null(inv_ion_mobilities, offset),
-            offset_or_null(retention_times, offset)};
+            offset_or_null(c.frame_ids, offset),
+            offset_or_null(c.scan_ids, offset),
+            offset_or_null(c.tofs, offset),
+            offset_or_null(c.intensities, offset),
+            offset_or_null(c.mzs, offset),
+            offset_or_null(c.inv_ion_mobilities, offset),
+            offset_or_null(c.retention_times, offset),
+            offset_or_null(c.raw_intensities, offset)};
         offset += frame_descs.at(indexes[ii]).num_peaks;
     }
     // Large columns get transparent huge pages where they pay (huge_pages.h), which
     // depends on the number of threads: settled inside decode_frames().
     const size_t total = offset;
     auto prepare = [&](size_t n_threads) {
-        prepare_output_columns({{frame_ids, total * sizeof(uint32_t)},
-                                {scan_ids, total * sizeof(uint32_t)},
-                                {tofs, total * sizeof(uint32_t)},
-                                {intensities, total * sizeof(uint32_t)},
-                                {mzs, total * sizeof(double)},
-                                {inv_ion_mobilities, total * sizeof(double)},
-                                {retention_times, total * sizeof(double)}},
+        prepare_output_columns({{c.frame_ids, total * sizeof(uint32_t)},
+                                {c.scan_ids, total * sizeof(uint32_t)},
+                                {c.tofs, total * sizeof(uint32_t)},
+                                {c.intensities, total * sizeof(uint32_t)},
+                                {c.raw_intensities, total * sizeof(uint32_t)},
+                                {c.mzs, total * sizeof(double)},
+                                {c.inv_ion_mobilities, total * sizeof(double)},
+                                {c.retention_times, total * sizeof(double)}},
                                n_threads);
     };
     decode_frames(indexes, no_indexes, outputs, prepare);
@@ -886,6 +923,7 @@ void TimsDataHandle::decode_frames(const uint32_t* indexes,
             use_buffer_if_missing(out.scan_ids, requested.scan_ids);
             use_buffer_if_missing(out.tofs, requested.tofs);
             use_buffer_if_missing(out.intensities, requested.intensities);
+            use_buffer_if_missing(out.raw_intensities, requested.raw_intensities);
             use_buffer_if_missing(out.mzs, requested.mzs);
             use_buffer_if_missing(out.inv_ion_mobilities, requested.inv_ion_mobilities);
             use_buffer_if_missing(out.retention_times, requested.retention_times);
@@ -914,7 +952,8 @@ void TimsDataHandle::decode_frames(const uint32_t* indexes,
     for(const auto& task : to_decode)
     {
         const FrameOutput& o = task.output;
-        const size_t per_peak = 4 * ((o.frame_ids != nullptr) + (o.scan_ids != nullptr) + (o.tofs != nullptr) + (o.intensities != nullptr))
+        const size_t per_peak = 4 * ((o.frame_ids != nullptr) + (o.scan_ids != nullptr) + (o.tofs != nullptr) + (o.intensities != nullptr)
+                                     + (o.raw_intensities != nullptr))
                               + 8 * ((o.mzs != nullptr) + (o.inv_ion_mobilities != nullptr) + (o.retention_times != nullptr));
         out_bytes += per_peak * frame_descs.at(task.frame_id).num_peaks;
     }
@@ -930,7 +969,7 @@ void TimsDataHandle::decode_frames(const uint32_t* indexes,
             for(const void* p : {static_cast<const void*>(o.frame_ids), static_cast<const void*>(o.scan_ids),
                                  static_cast<const void*>(o.tofs), static_cast<const void*>(o.intensities),
                                  static_cast<const void*>(o.mzs), static_cast<const void*>(o.inv_ion_mobilities),
-                                 static_cast<const void*>(o.retention_times)})
+                                 static_cast<const void*>(o.retention_times), static_cast<const void*>(o.raw_intensities)})
                 if(p != nullptr)
                 {
                     checked++;
@@ -951,8 +990,7 @@ void TimsDataHandle::decode_frames(const uint32_t* indexes,
     auto decode_into = [](const TimsFrame& frame, const TimsFrame::DecompressedView& data,
                           const FrameOutput& out, bool streaming)
     {
-        frame.decode(data, out.frame_ids, out.scan_ids, out.tofs, out.intensities,
-                     out.mzs, out.inv_ion_mobilities, out.retention_times, streaming);
+        frame.decode(data, out, streaming);
     };
 
     if(n_threads <= 1)
@@ -1008,6 +1046,7 @@ void TimsDataHandle::decode_frames(const uint32_t* indexes,
         copy_column(from.scan_ids, to.scan_ids, size);
         copy_column(from.tofs, to.tofs, size);
         copy_column(from.intensities, to.intensities, size);
+        copy_column(from.raw_intensities, to.raw_intensities, size);
         copy_column(from.mzs, to.mzs, size);
         copy_column(from.inv_ion_mobilities, to.inv_ion_mobilities, size);
         copy_column(from.retention_times, to.retention_times, size);

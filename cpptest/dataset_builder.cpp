@@ -255,6 +255,7 @@ void Columns::resize(size_t n)
     mz.resize(n);
     inv_ion_mobility.resize(n);
     retention_time.resize(n);
+    raw_intensity.resize(n);
 }
 
 uint32_t corrected_intensity(uint32_t raw, double accumulation_time)
@@ -300,6 +301,7 @@ Columns expected_columns(const DatasetSpec& spec, const std::vector<uint32_t>& i
                 c.scan.push_back(s);
                 c.tof.push_back(p.tof);
                 c.intensity.push_back(corrected_intensity(p.intensity, it->accumulation_time));
+                c.raw_intensity.push_back(p.intensity);
                 c.mz.push_back(expected_mz(p.tof));
                 c.inv_ion_mobility.push_back(expected_inv_ion_mobility(s, max_num_scans));
                 c.retention_time.push_back(it->time);

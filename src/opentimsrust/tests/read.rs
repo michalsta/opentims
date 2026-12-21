@@ -424,10 +424,12 @@ fn handles_move_between_threads() {
 
 // Extracts `ids` with a workspace, into columns sized for them.
 fn extract_with(ot: &OpenTims, ws: &mut Workspace, ids: &[u32]) -> opentimsrust::Peaks {
-    let want = ot.query(ids, Columns::ALL).unwrap();
+    let want = ot
+        .query(ids, Columns::ALL | Columns::RAW_INTENSITY)
+        .unwrap();
     let n = want.len();
-    let (mut frame, mut scan, mut tof, mut intensity) =
-        (vec![0; n], vec![0; n], vec![0; n], vec![0; n]);
+    let (mut frame, mut scan, mut tof, mut intensity, mut raw) =
+        (vec![0; n], vec![0; n], vec![0; n], vec![0; n], vec![0; n]);
     let (mut mz, mut im, mut rt) = (vec![0.0; n], vec![0.0; n], vec![0.0; n]);
     let got = ot
         .extract_into_with(
@@ -441,6 +443,7 @@ fn extract_with(ot: &OpenTims, ws: &mut Workspace, ids: &[u32]) -> opentimsrust:
                 mz: Some(&mut mz),
                 inv_ion_mobility: Some(&mut im),
                 retention_time: Some(&mut rt),
+                raw_intensity: Some(&mut raw),
             },
         )
         .unwrap();
@@ -452,6 +455,7 @@ fn extract_with(ot: &OpenTims, ws: &mut Workspace, ids: &[u32]) -> opentimsrust:
     assert_eq!(mz, want.mz);
     assert_eq!(im, want.inv_ion_mobility);
     assert_eq!(rt, want.retention_time);
+    assert_eq!(raw, want.raw_intensity);
     want
 }
 
@@ -533,7 +537,8 @@ fn one_handle_shared_by_threads() {
     sync::<OpenTims>();
 
     let ot = open();
-    let want = ot.query_all(Columns::ALL).unwrap();
+    let every = Columns::ALL | Columns::RAW_INTENSITY;
+    let want = ot.query_all(every).unwrap();
     let want_tic = ot.frames_tic().unwrap();
     // One extraction thread sends every query down the core's single-threaded path,
     // whose scratch the threads then contend for.
@@ -544,7 +549,7 @@ fn one_handle_shared_by_threads() {
                 s.spawn(|| {
                     let mut ws = Workspace::new().unwrap();
                     for _ in 0..50 {
-                        assert_eq!(ot.query_all(Columns::ALL).unwrap(), want);
+                        assert_eq!(ot.query_all(every).unwrap(), want);
                         assert_eq!(ot.query(&[2], Columns::ALL).unwrap().tof, want.tof[5..]);
                         assert_eq!(extract_with(&ot, &mut ws, &[1, 2]), want);
                         assert_eq!(ot.frames_tic().unwrap(), want_tic);
@@ -557,4 +562,109 @@ fn one_handle_shared_by_threads() {
         });
     }
     opentimsrust::set_num_threads(0).unwrap();
+}
+
+/// A copy of test.d with AccumulationTime 40 ms in frame 1 and 137.5 ms in frame 2,
+/// so that corrected and raw intensities differ.
+fn varied_accumulation_times() -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("opentimsrust-raw-{}", std::process::id()));
+    let target = dir.join("varied.d");
+    std::fs::create_dir_all(&target).unwrap();
+    for name in ["analysis.tdf", "analysis.tdf_bin"] {
+        std::fs::copy(data_path().join(name), target.join(name)).unwrap();
+    }
+    let tdf = std::ffi::CString::new(target.join("analysis.tdf").to_str().unwrap()).unwrap();
+    let sql = std::ffi::CString::new(
+        "UPDATE Frames SET AccumulationTime = 40 WHERE Id = 1; \
+         UPDATE Frames SET AccumulationTime = 137.5 WHERE Id = 2;",
+    )
+    .unwrap();
+    unsafe {
+        use libsqlite3_sys as sql3;
+        let mut db = std::ptr::null_mut();
+        assert_eq!(sql3::sqlite3_open(tdf.as_ptr(), &mut db), sql3::SQLITE_OK);
+        let rc = sql3::sqlite3_exec(
+            db,
+            sql.as_ptr(),
+            None,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        );
+        sql3::sqlite3_close(db);
+        assert_eq!(rc, sql3::SQLITE_OK);
+    }
+    target
+}
+
+#[test]
+fn raw_intensities() {
+    assert!(!Columns::ALL.contains(Columns::RAW_INTENSITY));
+    let ot = open();
+    let p = ot
+        .query(&[1, 2], Columns::INTENSITY | Columns::RAW_INTENSITY)
+        .unwrap();
+    assert_eq!(p.raw_intensity, p.intensity, "test.d has 100 ms frames");
+    assert!(ot
+        .query(&[1, 2], Columns::ALL)
+        .unwrap()
+        .raw_intensity
+        .is_empty());
+
+    let path = varied_accumulation_times();
+    let ot = OpenOptions::new()
+        .conversion(Conversion::OpenSource)
+        .open(&path)
+        .unwrap();
+    for (frame, acc) in [(1u32, 40.0f64), (2, 137.5)] {
+        let p = ot
+            .query(&[frame], Columns::INTENSITY | Columns::RAW_INTENSITY)
+            .unwrap();
+        assert_ne!(p.raw_intensity, p.intensity);
+        let corrected: Vec<u32> = p
+            .raw_intensity
+            .iter()
+            .map(|&r| (r as f64 * (100.0 / acc) + 0.5).floor() as u32)
+            .collect();
+        assert_eq!(p.intensity, corrected, "frame {frame}");
+    }
+
+    let ids = [2, 1, 2];
+    let expected = ot
+        .query(&ids, Columns::ALL | Columns::RAW_INTENSITY)
+        .unwrap();
+    assert_eq!(
+        ot.query(&ids, Columns::RAW_INTENSITY)
+            .unwrap()
+            .raw_intensity,
+        expected.raw_intensity
+    );
+    let n = expected.len();
+    let mut ws = Workspace::new().unwrap();
+    for use_ws in [false, true] {
+        let (mut raw, mut tof) = (vec![0u32; n], vec![0u32; n]);
+        let out = PeakBuffers {
+            tof: Some(&mut tof),
+            raw_intensity: Some(&mut raw),
+            ..Default::default()
+        };
+        let written = if use_ws {
+            ot.extract_into_with(&mut ws, &ids, out).unwrap()
+        } else {
+            ot.extract_into(&ids, out).unwrap()
+        };
+        assert_eq!(written, n);
+        assert_eq!(raw, expected.raw_intensity, "workspace: {use_ws}");
+        assert_eq!(tof, expected.tof, "workspace: {use_ws}");
+    }
+    let mut short = vec![0u32; n - 1];
+    let out = PeakBuffers {
+        raw_intensity: Some(&mut short),
+        ..Default::default()
+    };
+    assert!(matches!(
+        ot.extract_into(&ids, out),
+        Err(Error::InvalidArgument(_))
+    ));
+    drop(ot);
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }

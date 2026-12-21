@@ -245,8 +245,14 @@ impl Columns {
     pub const MZ: Columns = Columns(1 << 4);
     pub const INV_ION_MOBILITY: Columns = Columns(1 << 5);
     pub const RETENTION_TIME: Columns = Columns(1 << 6);
-    /// The columns stored in the data: frame, scan, tof and intensity.
+    /// Intensities as stored: detector counts, without the correction to a 100 ms
+    /// accumulation time that [`INTENSITY`](Self::INTENSITY) has. Not part of
+    /// [`ALL`](Self::ALL) (as in the Python and R packages): ask for it by name.
+    pub const RAW_INTENSITY: Columns = Columns(1 << 7);
+    /// The columns decoded without a converter: frame, scan, tof and intensity
+    /// (corrected; see [`RAW_INTENSITY`](Self::RAW_INTENSITY)).
     pub const RAW: Columns = Columns(0b0001111);
+    /// Every column but [`RAW_INTENSITY`](Self::RAW_INTENSITY).
     pub const ALL: Columns = Columns(0b1111111);
 
     pub const fn contains(self, other: Columns) -> bool {
@@ -282,11 +288,14 @@ pub struct Peaks {
     pub frame: Vec<u32>,
     pub scan: Vec<u32>,
     pub tof: Vec<u32>,
+    /// Intensity, corrected to a 100 ms accumulation time.
     pub intensity: Vec<u32>,
     pub mz: Vec<f64>,
     pub inv_ion_mobility: Vec<f64>,
     /// Retention time, in seconds.
     pub retention_time: Vec<f64>,
+    /// Intensity as stored, without the accumulation-time correction.
+    pub raw_intensity: Vec<u32>,
     len: usize,
 }
 
@@ -312,6 +321,7 @@ pub struct PeakBuffers<'a> {
     pub mz: Option<&'a mut [f64]>,
     pub inv_ion_mobility: Option<&'a mut [f64]>,
     pub retention_time: Option<&'a mut [f64]>,
+    pub raw_intensity: Option<&'a mut [u32]>,
 }
 
 /// Options for opening a dataset.
@@ -515,6 +525,7 @@ impl OpenTims {
             mz: vec![0.0; col(Columns::MZ)],
             inv_ion_mobility: vec![0.0; col(Columns::INV_ION_MOBILITY)],
             retention_time: vec![0.0; col(Columns::RETENTION_TIME)],
+            raw_intensity: vec![0; col(Columns::RAW_INTENSITY)],
             len: n,
         };
         if n == 0 || columns.is_empty() {
@@ -539,6 +550,7 @@ impl OpenTims {
                 p(&mut peaks.mz),
                 p(&mut peaks.inv_ion_mobility),
                 p(&mut peaks.retention_time),
+                p(&mut peaks.raw_intensity),
                 err,
             )
         })?;
@@ -600,6 +612,7 @@ impl OpenTims {
                 "retention_time",
                 out.retention_time.as_ref().map(|b| b.len()),
             ),
+            ("raw_intensity", out.raw_intensity.as_ref().map(|b| b.len())),
         ];
         for (name, len) in lens {
             if let Some(len) = len {
@@ -621,6 +634,7 @@ impl OpenTims {
             opt_ptr(&mut out.mz),
             opt_ptr(&mut out.inv_ion_mobility),
             opt_ptr(&mut out.retention_time),
+            opt_ptr(&mut out.raw_intensity),
         );
         check(|err| unsafe {
             match ws {
@@ -635,6 +649,7 @@ impl OpenTims {
                     cols.4,
                     cols.5,
                     cols.6,
+                    cols.7,
                     err,
                 ),
                 Some(ws) => ffi::ot_extract_frames_ws(
@@ -649,6 +664,7 @@ impl OpenTims {
                     cols.4,
                     cols.5,
                     cols.6,
+                    cols.7,
                     err,
                 ),
             }

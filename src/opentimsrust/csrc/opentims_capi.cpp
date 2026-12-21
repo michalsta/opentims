@@ -292,13 +292,16 @@ size_t ot_no_peaks_in_slice(OtHandle* h, uint32_t start, uint32_t end, uint32_t 
     return guarded(err, SIZE_MAX, [&] { return H(h).no_peaks_in_slice(start, end, step); });
 }
 
-// Each non-null column must hold ot_no_peaks_in_frames(ids) values.
+// Each non-null column must hold ot_no_peaks_in_frames(ids) values. intensities are
+// corrected to a 100 ms accumulation time, raw_intensities are as stored.
 int ot_extract_frames(OtHandle* h, const uint32_t* ids, size_t n,
                       uint32_t* frame_ids, uint32_t* scan_ids, uint32_t* tofs, uint32_t* intensities,
-                      double* mzs, double* inv_ion_mobilities, double* retention_times, char** err)
+                      double* mzs, double* inv_ion_mobilities, double* retention_times,
+                      uint32_t* raw_intensities, char** err)
 {
     return guarded(err, 0, [&] {
-        H(h).extract_frames(ids, n, frame_ids, scan_ids, tofs, intensities, mzs, inv_ion_mobilities, retention_times);
+        H(h).extract_frames(ids, n, PeakColumns{frame_ids, scan_ids, tofs, intensities, mzs, inv_ion_mobilities,
+                                                retention_times, raw_intensities});
         return 1;
     });
 }
@@ -407,7 +410,8 @@ void ot_workspace_free(OtWorkspace* w)
 // may use the handle meanwhile (each with its own workspace).
 int ot_extract_frames_ws(OtHandle* h, OtWorkspace* ws, const uint32_t* ids, size_t n,
                          uint32_t* frame_ids, uint32_t* scan_ids, uint32_t* tofs, uint32_t* intensities,
-                         double* mzs, double* inv_ion_mobilities, double* retention_times, char** err)
+                         double* mzs, double* inv_ion_mobilities, double* retention_times,
+                         uint32_t* raw_intensities, char** err)
 {
     return guarded(err, 0, [&] {
         Workspace& w = W(ws);
@@ -418,8 +422,9 @@ int ot_extract_frames_ws(OtHandle* h, OtWorkspace* ws, const uint32_t* ids, size
             const TimsFrame& frame = frame_or_throw(h, ids[ii]);
             if(frame.num_peaks == 0)
                 continue;
-            frame.save_to_buffs(at(frame_ids, offset), at(scan_ids, offset), at(tofs, offset), at(intensities, offset),
-                                at(mzs, offset), at(inv_ion_mobilities, offset), at(retention_times, offset),
+            frame.save_to_buffs(PeakColumns{at(frame_ids, offset), at(scan_ids, offset), at(tofs, offset),
+                                            at(intensities, offset), at(mzs, offset), at(inv_ion_mobilities, offset),
+                                            at(retention_times, offset), at(raw_intensities, offset)},
                                 w.buffer_for(frame), w.ctx.get());
             offset += frame.num_peaks;
         }

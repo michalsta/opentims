@@ -86,6 +86,7 @@ extern "C" {
         mzs: *mut f64,
         inv_ion_mobilities: *mut f64,
         retention_times: *mut f64,
+        raw_intensities: *mut u32,
         err: *mut *mut c_char,
     ) -> c_int;
 
@@ -172,6 +173,7 @@ extern "C" {
         mzs: *mut f64,
         inv_ion_mobilities: *mut f64,
         retention_times: *mut f64,
+        raw_intensities: *mut u32,
         err: *mut *mut c_char,
     ) -> c_int;
     pub fn ot_for_each_peak_ws(
